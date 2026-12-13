@@ -1,6 +1,6 @@
 # Zero Framework API Shell
 
-> **Note:** This repository is an API-compatible pure-Python implementation built on [ml-switcheroo-ir](https://github.com/SamuelMarks/ml-switcheroo-ir) and `pydantic`, with zero runtime `numpy` or third-party execution dependencies.
+> **Note:** This repository is an API-compatible pure-Python implementation of Google's [Pax](https://github.com/google/pax) and [Praxis](https://github.com/google/praxis) built on [ml-switcheroo-ir](https://github.com/SamuelMarks/ml-switcheroo-ir) (`v0.0.9`), [ml-switcheroo-compiler](https://github.com/SamuelMarks/ml-switcheroo-compiler) (`v0.0.4`), `pydantic`, and the pure-Python `zero-{jax,chex,optax,orbax,grain}` ecosystem, with zero runtime `numpy` or native C/C++ execution dependencies.
 
 # zero-pax
 
@@ -14,16 +14,37 @@
 
 ## Why this project exists
 
-`zero-pax` is a foundational component of the **Abstract ML Machine Ecosystem**. The ecosystem solves the N-to-M translation problem in Machine Learning: instead of writing bespoke translators for every frontend framework (JAX, PyTorch, Keras) to every hardware target (WASM, WebGPU, TensorRT), computations are traced from N frontends into a strictly defined Intermediate Representation (IR, via `ml-switcheroo-ir`), which is then consumed by M backends.
+`zero-pax` is a foundational component of the **Abstract ML Machine Ecosystem**. The ecosystem solves the N-to-M translation problem in Machine Learning: instead of writing bespoke translators for every frontend framework (JAX, PyTorch, Keras, Pax) to every hardware target (WASM, WebGPU, TensorRT), computations are traced from N frontends into a strictly defined Intermediate Representation (`ml-switcheroo-ir`) and differentiated/compiled via `ml-switcheroo-compiler`.
 
-`zero-pax` provides a **zero-dependency, pure Python implementation of the [Pax/Praxis](https://github.com/google/pax) API surface**. It accurately mirrors the mathematical semantics of the 108 Praxis layers—ranging from standard Activations and Convolutions to complex Attention mechanisms and Transformer blocks. 
+`zero-pax` provides a **pure-Python implementation of the [Pax/Praxis](https://github.com/google/pax) (`v1.4.0`) API surface** backed by a Haskell-inspired algebraic typing spine and full `zero-*` ecosystem orchestration:
+1. **108/108 Praxis Layers & Configurations (`zero_pax.praxis`)**: Certified against `ml-ecosystem-snapshots` `v0.0.9` (`pax_v1.4.0.json` via `ProvenSnapshot[EnvelopeAndHydratedPhase]`), covering activations, normalizations, convolutions, attentions, embeddings, SSM/recurrent blocks, ResNets, ViTs, Conformers, and Transformers.
+2. **Haskell-Inspired Algebraic Spine (`zero_pax._algebra`)**: Closed 12-variant `ZeroPaxDomainError` sum type with total `fold_zero_pax_error` elimination, refined `NewType` smart constructors with `Eq`/`Ord`/`HashableWitness` dictionaries, certified `ZERO_PAX_DIALECT_CONTRACT` (`Iso`/`Codec`/`RngWitness`), and phase-indexed `ProvenGraph[AcyclicSchemaShardingPhase]` -> `FrozenLogicalGraph` verification.
+3. **End-to-End `zero-*` Ecosystem Integration (`zero_pax.praxis.{sharding,trees}`, `zero_pax.paxml`)**:
+   - `zero-jax`: Mesh, `PartitionSpec`, `NamedSharding`, `checkpoint`/`remat`, `PyTree` parameter extraction/binding, `jit`, and `value_and_grad`.
+   - `zero-chex`: Rank, shape, dtype, tree-structure, and finiteness assertions across training and checkpoint boundaries.
+   - `zero-optax`: `PaxLearner` schedules, masked weight decay (`skip_lp_regularization`), gradient clipping, and optimizer chains (`adamw`, `adafactor`, `sgd`, `lion`).
+   - `zero-orbax`: `PaxCheckpointManager` step retention/restoration and `export_pax_model` artifact export.
+   - `zero-grain`: Deterministic `PaxGrainDataPipeline` batching, shuffling, sharding, and stateful iterator checkpointing inside `PaxTrainer`.
 
-Standard ML frameworks often bring heavy dependency chains, making them brittle and challenging to deploy in constrained or browser-based environments. `zero-pax` bypasses this by:
-1. Relying solely on the Python Standard Library, `pydantic`, and `ml-switcheroo-ir` types for pure-Python tensor evaluations.
-2. Replacing complex configurations with strict tensor validation and pure mathematical forward passes.
-3. Interoperating cleanly with the `ml-switcheroo-ir` Intermediate Representation for deterministic graph and dtype representation.
+---
 
-This allows complex Pax/Praxis models to be statically compiled, optimized, and deployed as source-to-browser payloads (like WASM or WGSL shaders) without any third-party overhead.
+## Development & Verification
+
+Provision the environment and run the full verification suite via `./setup_dev_env.sh --exec`:
+
+```bash
+./setup_dev_env.sh
+./setup_dev_env.sh --exec ruff format --check src scripts tests
+./setup_dev_env.sh --exec ruff check src scripts tests
+./setup_dev_env.sh --exec mypy --strict src scripts tests
+./setup_dev_env.sh --exec interrogate -c pyproject.toml -vv -f 100 src scripts tests
+./setup_dev_env.sh --exec python3 scripts/check_docstrings.py src scripts tests
+./setup_dev_env.sh --exec python3 scripts/lint_typing_and_hacks.py src scripts tests
+./setup_dev_env.sh --exec python3 scripts/check_dependencies.py
+./setup_dev_env.sh --exec python3 scripts/check_compliance.py
+./setup_dev_env.sh --exec pytest --cov=src/zero_pax --cov=scripts --cov-branch --cov-report=json --cov-fail-under=100
+./setup_dev_env.sh --exec python3 scripts/check_function_coverage.py coverage.json src/zero_pax scripts
+```
 
 ---
 
@@ -41,4 +62,3 @@ at your option.
 Unless you explicitly state otherwise, any contribution intentionally submitted
 for inclusion in the work by you, as defined in the Apache-2.0 license, shall be
 dual licensed as above, without any additional terms or conditions.
- 

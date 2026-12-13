@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import inspect
 from collections.abc import Sequence
-from typing import Literal, Protocol, Union, runtime_checkable
+from typing import Literal, Protocol, TypeAlias, runtime_checkable
 
 from ml_switcheroo_ir import AttributeValue
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
@@ -226,7 +226,7 @@ class BasePraxisLayer(BaseModel):
         name: str,
         tpl: LayerTpl,
         default: BasePraxisLayer | StrictCallableLayerProtocol,
-    ) -> StrictCallableLayerProtocol:
+    ) -> BasePraxisLayer | StrictCallableLayerProtocol:
         """Resolve and parent-link a named sub-layer in `self.sublayers`.
 
         Args:
@@ -235,7 +235,7 @@ class BasePraxisLayer(BaseModel):
             default: Default callable layer when `tpl` is `None`.
 
         Returns:
-            Resolved and parent-linked `StrictCallableLayerProtocol`.
+            Resolved and parent-linked `BasePraxisLayer` or `StrictCallableLayerProtocol`.
         """
         self._ensure_setup()
         resolved = instantiate_layer(tpl, default, parent=self, name=name)
@@ -248,7 +248,6 @@ class BasePraxisLayer(BaseModel):
     def __call__(
         self,
         inputs: TensorOrScalar,
-        /,
         *args: TensorOrScalar,
         **kwargs: TensorOrScalar,
     ) -> Tensor:
@@ -267,7 +266,6 @@ class BasePraxisLayer(BaseModel):
     def fprop(
         self,
         inputs: TensorOrScalar,
-        /,
         *args: TensorOrScalar,
         **kwargs: TensorOrScalar,
     ) -> Tensor:
@@ -298,13 +296,9 @@ def as_tensor_if_present(val: TensorOrScalar | None) -> Tensor | None:
     return _ops.asarray(val)
 
 
-LayerTpl = Union[
-    PaxConfig[BasePraxisLayer],
-    type[BasePraxisLayer],
-    BasePraxisLayer,
-    CallableLayer,
-    None,
-]
+LayerTpl: TypeAlias = (
+    PaxConfig[BasePraxisLayer] | type[BasePraxisLayer] | BasePraxisLayer | CallableLayer | None
+)
 BasePraxisLayer.model_rebuild()
 
 
@@ -401,7 +395,7 @@ def instantiate_layer(
     *,
     parent: BasePraxisLayer | None = None,
     name: str | None = None,
-) -> StrictCallableLayerProtocol:
+) -> BasePraxisLayer | StrictCallableLayerProtocol:
     """Resolve a `LayerTpl` into a concrete `StrictCallableLayerProtocol` instance.
 
     Handles `PaxConfig` templates, `BasePraxisLayer` subclasses, already-instantiated

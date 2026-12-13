@@ -82,12 +82,12 @@ def _reduce_axes(
     out_flat: list[float] = []
     for kept_coord in itertools.product(*kept_ranges):
         base_idx = 0
-        for ax, c in zip(kept_axes, kept_coord):
+        for ax, c in zip(kept_axes, kept_coord, strict=True):
             base_idx += c * src_strides[ax]
         bucket: list[float] = []
         for red_coord in itertools.product(*red_ranges):
             idx = base_idx
-            for ax, c in zip(red_axes, red_coord):
+            for ax, c in zip(red_axes, red_coord, strict=True):
                 idx += c * src_strides[ax]
             bucket.append(src_flat[idx])
         out_flat.append(reducer(bucket) if bucket else 0.0)
@@ -380,7 +380,7 @@ def cumsum(x: TensorOrScalar, axis: int = 0) -> Tensor:
     out_flat = list(t.flat_data)
     for other_coord in itertools.product(*other_ranges):
         base_idx = 0
-        for ax, c in zip(other_axes, other_coord):
+        for ax, c in zip(other_axes, other_coord, strict=True):
             base_idx += c * src_strides[ax]
         running = 0.0
         for k in range(dim_len):

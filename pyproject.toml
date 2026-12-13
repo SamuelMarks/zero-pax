@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "zero-pax"
-version = "0.1.0"
-description = "Zero-dependency pure Python implementation of the Pax API surface."
+version = "0.2.0"
+description = "Pure Python Pax & Praxis implementation backed by ml-switcheroo-ir, ml-switcheroo-compiler, and the zero-* ecosystem."
 authors = [{ name = "Samuel Marks" }]
 requires-python = ">=3.10"
 dynamic = ["dependencies", "optional-dependencies"]
@@ -16,22 +16,34 @@ files = ["requirements.txt"]
 [tool.hatch.metadata.hooks.requirements_txt.optional-dependencies]
 test = ["requirements-test.txt"]
 
+[tool.hatch.build.targets.wheel]
+packages = ["src/zero_pax"]
+
 [tool.hatch.metadata]
 allow-direct-references = true
 
 [tool.ruff]
 line-length = 100
-target-version = "py39"
+target-version = "py310"
 
 [tool.ruff.lint]
-select = ["E", "F", "I", "UP", "B", "SIM", "ANN", "D"]
+select = ["E", "F", "I", "UP", "B", "SIM", "ANN", "D", "PGH003", "TID251"]
 ignore = ["E501", "D107", "D203", "D213"]
 
 [tool.ruff.lint.pydocstyle]
 convention = "google"
 
 [tool.pytest.ini_options]
-pythonpath = ["src", "."]
+pythonpath = [
+    ".",
+    "src",
+    "../zero-jax/src",
+    "../zero-chex/src",
+    "../zero-flax/src",
+    "../zero-optax/src",
+    "../zero-orbax/src",
+    "../zero-grain/src",
+]
 addopts = "--cov=src/zero_pax --cov=scripts --cov-branch --cov-report=term-missing --cov-fail-under=100"
 testpaths = ["tests"]
 
@@ -43,31 +55,92 @@ source = ["src/zero_pax", "scripts"]
 fail_under = 100
 show_missing = true
 exclude_lines = [
-    "pragma: no cover",
     "if __name__ == .__main__.:",
-    "if typing.TYPE_CHECKING:",
+    "@abstractmethod",
+    "\\.\\.\\.",
 ]
 
 [tool.mypy]
 python_version = "3.10"
+mypy_path = [
+    "src",
+    "../zero-jax/src",
+    "../zero-chex/src",
+    "../zero-flax/src",
+    "../zero-optax/src",
+    "../zero-orbax/src",
+    "../zero-grain/src",
+]
+files = ["src", "scripts", "tests"]
 plugins = ["pydantic.mypy"]
 strict = true
-ignore_missing_imports = true
-disallow_any_unimported = false
-disallow_any_expr = false
 disallow_any_explicit = true
 disallow_any_generics = true
 disallow_subclassing_any = true
-warn_return_any = true
-warn_unused_ignores = true
-no_implicit_optional = true
+disallow_untyped_defs = true
+disallow_incomplete_defs = true
 check_untyped_defs = true
-disable_error_code = ["override"]
+disallow_untyped_decorators = true
+no_implicit_optional = true
+warn_redundant_casts = true
+warn_unused_ignores = true
+warn_no_return = true
+warn_return_any = true
+warn_unused_configs = true
+warn_unreachable = true
+strict_equality = true
+enable_error_code = ["ignore-without-code", "redundant-expr", "truthy-bool"]
 
 [tool.pydantic-mypy]
 init_forbid_extra = true
 init_typed = true
 warn_required_dynamic_aliases = true
+
+[[tool.mypy.overrides]]
+module = ["tests", "tests.*"]
+disallow_untyped_decorators = false
+
+[[tool.mypy.overrides]]
+module = ["zero_pax._tensor_core", "zero_pax.praxis.layers.*"]
+disable_error_code = ["override"]
+
+[[tool.mypy.overrides]]
+module = [
+    "ml_ecosystem_snapshots.*",
+    "ml_switcheroo_compiler",
+    "ml_switcheroo_compiler.*",
+    "pytest",
+]
+ignore_missing_imports = true
+follow_imports = "skip"
+disable_error_code = ["import-untyped"]
+
+[[tool.mypy.overrides]]
+module = [
+    "zero_jax",
+    "zero_jax.*",
+    "zero_chex",
+    "zero_chex.*",
+    "zero_flax",
+    "zero_flax.*",
+    "zero_optax",
+    "zero_optax.*",
+    "zero_orbax",
+    "zero_orbax.*",
+    "zero_grain",
+    "zero_grain.*",
+    "ml_switcheroo_ir",
+    "ml_switcheroo_ir.*",
+    "ml_switcheroo_compiler.contracts",
+    "ml_switcheroo_compiler.contracts.*",
+    "ml_switcheroo_compiler.core.device",
+    "ml_switcheroo_compiler.core.dtype",
+    "ml_switcheroo_compiler.core.errors",
+    "ml_switcheroo_compiler.core.shape",
+    "ml_switcheroo_compiler.tree_util",
+]
+follow_imports = "silent"
+disallow_any_explicit = false
 
 [tool.interrogate]
 ignore-init-method = false
@@ -76,8 +149,10 @@ ignore-magic = false
 ignore-semiprivate = false
 ignore-private = false
 ignore-property-decorators = false
+ignore-setters = false
 ignore-module = false
 ignore-nested-functions = false
 ignore-nested-classes = false
 fail-under = 100
 verbose = 2
+exclude = ["setup.py", "docs", "build", "dist", ".venv", ".git"]

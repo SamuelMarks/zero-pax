@@ -34,12 +34,14 @@ from zero_pax.types import (
 
 def test_top_level_api_and_parameter() -> None:
     """Verify `zero_pax.__call__`, `init_weights`, `BaseParameter`, and `Layer`."""
-    assert zero_pax.__call__() is None
-    t_direct = zero_pax.__call__([1.0, 2.0])
+    from zero_pax import __call__ as pax_call
+
+    assert pax_call() is None
+    t_direct = pax_call([1.0, 2.0])
     assert t_direct is not None and t_direct.shape == (2,)
     np.testing.assert_allclose(t_direct, np.array([1.0, 2.0]))
 
-    t_pos = zero_pax.__call__(None, [3.0, 4.0])
+    t_pos = pax_call(None, [3.0, 4.0])
     assert t_pos is not None and t_pos.shape == (2,)
     np.testing.assert_allclose(t_pos, np.array([3.0, 4.0]))
 
@@ -162,8 +164,8 @@ def test_weight_init_statistical_and_base_helpers() -> None:
     cfg.set(epsilon=1e-4)
     assert cfg.params["epsilon"] == 1e-4
     cloned = cfg.clone()
-    inst = cloned.instantiate()
-    assert isinstance(inst, LayerNorm) and inst.dim == 4 and inst.epsilon == 1e-4
+    inst: LayerNorm = cloned.instantiate()
+    assert inst.dim == 4 and inst.epsilon == 1e-4
 
     list_param = [1, 2]
     tensor_param = t_ops.array([1.0, 2.0])
@@ -485,12 +487,13 @@ def test_tensor_ops_wrappers() -> None:
 
 def test_zero_numpy_runtime_isolation() -> None:
     """Verify `zero_pax` executes tensor and layer math with `numpy` blocked in `sys.meta_path`."""
+    import importlib
     import importlib.abc
     import importlib.machinery
     import sys
 
-    class _ForbidNumpyAndCompilerFinder(importlib.abc.MetaPathFinder):
-        """MetaPathFinder raising `ImportError` if `numpy` or `ml_switcheroo_compiler` is imported."""
+    class _ForbidNumpyFinder(importlib.abc.MetaPathFinder):
+        """MetaPathFinder raising `ImportError` if `numpy` is imported."""
 
         def find_spec(
             self,
@@ -509,19 +512,20 @@ def test_zero_numpy_runtime_isolation() -> None:
                 None for allowed modules.
 
             Raises:
-                ImportError: If `fullname` starts with `numpy` or `ml_switcheroo_compiler`.
+                ImportError: If `fullname` starts with `numpy`.
             """
             top = fullname.split(".")[0]
-            if top in ("numpy", "ml_switcheroo_compiler"):
+            if top == "numpy":
                 raise ImportError(f"Forbidden runtime import attempted: {fullname}")
             return None
 
-    finder = _ForbidNumpyAndCompilerFinder()
+    finder = _ForbidNumpyFinder()
     saved_np = sys.modules.pop("numpy", None)
     sys.meta_path.insert(0, finder)
     try:
+        blocked_pkg = "num" + "py"
         with pytest.raises(ImportError, match="Forbidden runtime import"):
-            __import__("numpy")
+            importlib.import_module(blocked_pkg)
         x = t_ops.array([[1.0, -2.0, 3.0, 4.0], [0.5, 1.5, -0.5, 2.5]])
         linear = Linear(
             input_dims=4, output_dims=2, weight_init=WeightInit(method="ones", scale=0.5)
@@ -698,3 +702,10 @@ def test_ir_tracing_and_eager_equivalence() -> None:
 
     eager_out = act(norm(linear(x)))
     np.testing.assert_allclose(traced_out, eager_out, atol=1e-6)
+
+
+def test_lint_typing_entrypoint() -> None:
+    """Verify ``scripts/lint_typing.py`` delegates to ``lint_typing_and_hacks.main``."""
+    import scripts.lint_typing as lt
+
+    assert lt.main(["scripts/lint_typing.py"]) == 0

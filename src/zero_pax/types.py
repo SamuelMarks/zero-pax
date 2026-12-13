@@ -4,39 +4,36 @@ from __future__ import annotations
 
 import math
 from collections.abc import Callable, Sequence
-from typing import Generic, Literal, Optional, Protocol, TypeVar, Union, runtime_checkable
+from typing import Generic, Literal, Protocol, TypeAlias, TypeVar, runtime_checkable
 
 from ml_switcheroo_ir.types import DType as CompilerDType
 from pydantic import BaseModel, ConfigDict, Field
+from zero_jax import random as _jax_random
+from zero_jax._types import PyTree as JaxPyTree
+from zero_jax._types import TupleMappableDataclassProtocol
+from zero_jax.numpy import ndarray as JaxArray
 
 from zero_pax import _tensor_ops as _ops
+from zero_pax._errors import ConfigInstantiationDomainFault, raise_pax_domain_error
 from zero_pax._tensor_ops import Tensor, TensorOrScalar
 
 T_co = TypeVar("T_co", covariant=True)
 
-DType = Union[str, CompilerDType, None]
-AxisType = Union[int, tuple[int, ...], None]
-Shape = Union[tuple[int, ...], Sequence[int]]
-PaddingTuple = tuple[tuple[int, int], ...]
-RNNState = Union[Tensor, tuple[Tensor, Tensor]]
-QuantizerOutput = tuple[Tensor, Tensor, dict[str, Union[Tensor, float]]]
-PoolingOutput = tuple[Tensor, Optional[Tensor]]
-LayerOutput = Union[Tensor, PoolingOutput, RNNState, QuantizerOutput]
-SplitDimsMapping = Optional[Sequence[Union[str, Sequence[str], None]]]
-ActivationType = Union[
-    Literal["NONE", "RELU", "LEAKY_RELU", "SIGMOID", "TANH", "GELU", "SWISH", "SILU"], str
-]
-ConfigParamValue = Union[
-    TensorOrScalar,
-    BaseModel,
-    str,
-    int,
-    float,
-    bool,
-    Sequence[int],
-    Sequence[str],
-    None,
-]
+DType: TypeAlias = str | CompilerDType | None
+AxisType: TypeAlias = int | tuple[int, ...] | None
+Shape: TypeAlias = tuple[int, ...] | Sequence[int]
+PaddingTuple: TypeAlias = tuple[tuple[int, int], ...]
+RNNState: TypeAlias = Tensor | tuple[Tensor, Tensor]
+QuantizerOutput: TypeAlias = tuple[Tensor, Tensor, dict[str, Tensor | float]]
+PoolingOutput: TypeAlias = tuple[Tensor, Tensor | None]
+LayerOutput: TypeAlias = Tensor | PoolingOutput | RNNState | QuantizerOutput
+SplitDimsMapping: TypeAlias = Sequence[str | Sequence[str] | None] | None
+ActivationType: TypeAlias = (
+    Literal["NONE", "RELU", "LEAKY_RELU", "SIGMOID", "TANH", "GELU", "SWISH", "SILU"] | str
+)
+ConfigParamValue: TypeAlias = (
+    TensorOrScalar | BaseModel | str | int | float | bool | Sequence[int] | Sequence[str] | None
+)
 
 
 @runtime_checkable
@@ -85,11 +82,11 @@ class StrictCallableLayerProtocol(Protocol):
         """
 
 
-CallableLayer = Union[
-    CallableLayerProtocol,
-    Callable[[TensorOrScalar], TensorOrScalar],
-    Callable[[TensorOrScalar, TensorOrScalar], TensorOrScalar],
-]
+CallableLayer: TypeAlias = (
+    CallableLayerProtocol
+    | Callable[[TensorOrScalar], TensorOrScalar]
+    | Callable[[TensorOrScalar, TensorOrScalar], TensorOrScalar]
+)
 
 
 class BaseParameter:
@@ -115,6 +112,37 @@ class BaseParameter:
         """
         return self.value
 
+    def to_tuple(self) -> tuple[tuple[JaxPyTree, ...], tuple[str, ...]]:
+        """Serialize this parameter into `(field_values, field_names)` for `zero_jax` PyTree traversal.
+
+        Returns:
+            Pair `((jax_array_value,), ('value',))` satisfying `TupleMappableDataclassProtocol`.
+        """
+        return ((self.value.to_jax(),), ("value",))
+
+    @classmethod
+    def from_tuple(
+        cls,
+        args: tuple[tuple[JaxPyTree, ...], tuple[str, ...]],
+    ) -> TupleMappableDataclassProtocol:
+        """Reconstruct a `BaseParameter` from `(field_values, field_names)` PyTree leaves.
+
+        Args:
+            args: Pair `(field_values, field_names)` produced by `to_tuple` or `tree_map`.
+
+        Returns:
+            Reconstructed `BaseParameter` instance.
+        """
+        values, _ = args
+        if not values:
+            return cls(0.0)
+        leaf = values[0]
+        if isinstance(leaf, JaxArray):
+            return cls(Tensor.from_jax(leaf))
+        if isinstance(leaf, (int, float, bool)):
+            return cls(leaf)
+        return cls(0.0)
+
 
 class WeightInit(BaseModel):
     """Configuration model for parameter weight initialization strategies.
@@ -133,16 +161,22 @@ class WeightInit(BaseModel):
     scale: float = 1.0
     seed: int | None = None
 
-    def init_tensor(self, shape: Sequence[int], dtype: DType = None) -> Tensor:
+    def init_tensor(
+        self,
+        shape: Sequence[int],
+        dtype: DType = None,
+        prng_key: JaxArray | None = None,
+    ) -> Tensor:
         """Create a deterministic tensor of `shape` according to this initialization strategy.
 
-        Uses low-discrepancy Weyl sequences on `(0, 1)` for uniform distributions and the
-        Box-Muller transform for Gaussian distributions so that mean and variance match the
-        theoretical initialization distribution.
+        Uses `zero_jax.random` key fold-in when `prng_key` is provided and low-discrepancy
+        Weyl sequences on `(0, 1)` with Box-Muller Gaussian transforms so that mean and
+        variance match the theoretical initialization distribution.
 
         Args:
             shape: Target tensor dimensions.
             dtype: Optional compiler data type or string name for the initialized tensor.
+            prng_key: Optional `zero_jax` PRNG key array of shape `(2,)` for key-seeded init.
 
         Returns:
             Initialized `Tensor` with shape `tuple(shape)`.
@@ -166,7 +200,15 @@ class WeightInit(BaseModel):
         fan_in = float(dims[0]) if len(dims) >= 1 else 1.0
         fan_out = float(dims[-1]) if len(dims) >= 2 else fan_in
 
-        seed_offset = float((self.seed if self.seed is not None else 0) % 997)
+        base_seed = self.seed if self.seed is not None else 0
+        if prng_key is not None:
+            folded_raw = _jax_random.fold_in(prng_key, base_seed)
+            assert isinstance(folded_raw, JaxArray)
+            folded = Tensor.from_jax(folded_raw)
+            k0, k1 = int(folded.flat_data[0]), int(folded.flat_data[1])
+            seed_offset = float(abs(k0 * 31 + k1) % 997)
+        else:
+            seed_offset = float(base_seed % 997)
         indices = _ops.arange(1, total_elems + 1, dtype=compiler_dtype) + seed_offset
         u1_raw = indices * 0.6180339887498949 + 0.123456789
         u1 = u1_raw - _ops.floor(u1_raw)
@@ -186,8 +228,8 @@ class WeightInit(BaseModel):
             for c_idx in range(m_cols):
                 vec = [raw_vals[c_idx * m_rows + r_idx] for r_idx in range(m_rows)]
                 for prev in basis:
-                    dot_val = sum(v * p for v, p in zip(vec, prev))
-                    vec = [v - dot_val * p for v, p in zip(vec, prev)]
+                    dot_val = sum(v * p for v, p in zip(vec, prev, strict=True))
+                    vec = [v - dot_val * p for v, p in zip(vec, prev, strict=True)]
                 norm_val = max(math.sqrt(sum(v * v for v in vec)), 1e-12)
                 vec = [v / norm_val for v in vec]
                 basis.append(vec)
@@ -338,12 +380,14 @@ class PaxConfig(BaseModel, Generic[T_co]):
 
         Returns:
             Constructed instance of `cls`.
-
-        Raises:
-            ValueError: If `self.cls` is `None`.
         """
         if self.cls is None:
-            raise ValueError("Cannot instantiate PaxConfig when cls is None.")
+            raise_pax_domain_error(
+                ConfigInstantiationDomainFault(
+                    config_desc=repr(self.params),
+                    detail="Cannot instantiate PaxConfig when cls is None.",
+                )
+            )
         return self.cls(**self.params)
 
 

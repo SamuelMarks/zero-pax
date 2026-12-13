@@ -354,7 +354,7 @@ class DepthwiseConv1D(BasePraxisLayer):
         c_in = self._resolve_channel_dims(c_raw)
         k_sz = self._resolve_kernel_size()
         dil = self.rhs_dilation_rate if self.rhs_dilation_rate > 0 else 1
-        stride = self.filter_stride[0] if (self.filter_stride and self.filter_stride[0] > 0) else 1
+        stride = self.filter_stride[0] if self.filter_stride[0] > 0 else 1
 
         w_t: Tensor
         if w is None:

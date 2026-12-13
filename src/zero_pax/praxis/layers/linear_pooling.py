@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 from zero_pax import _tensor_ops as _ops
-from zero_pax.praxis.base import BasePraxisLayer, LayerTpl, instantiate_layer
+from zero_pax.praxis.base import BasePraxisLayer, LayerTpl
 from zero_pax.praxis.layers.activations import Identity, ReLU
 from zero_pax.types import (
     PoolingOutput,
@@ -380,7 +380,7 @@ class MLPBlock(BasePraxisLayer):
                 dropout_tpl=self.dropout_tpl,
                 params_init=self.params_init,
             )
-            ff = instantiate_layer(tpl_to_use, default_ff, parent=self, name=f"ff_{idx}")
+            ff = self.get_sublayer(f"ff_{idx}", tpl_to_use, default_ff)
             w_layer = (
                 w
                 if (w is not None and (idx == 0 or _ops.asarray(w).shape == (in_d, feat_dim)))

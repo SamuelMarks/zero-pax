@@ -1,22 +1,57 @@
-"""Core pure-Python Tensor engine, dtypes, indexing, and ml_switcheroo_ir graph tracing."""
+"""Core pure-Python Tensor engine, dtypes, indexing, zero-jax/compiler bridges, and IR tracing."""
 
 from __future__ import annotations
 
 import array as _py_array
-import builtins
 import inspect
 import itertools
 import math
-import typing
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
-from types import BuiltinFunctionType, FunctionType, MethodType
-from typing import Protocol, TypeVar, Union, runtime_checkable
+from types import BuiltinFunctionType, EllipsisType, FunctionType, MethodType
+from typing import Protocol, TypeAlias, TypeVar, runtime_checkable
 
-from ml_switcheroo_ir import AttributeValue, LogicalGraph, LogicalNode, TensorSpec
+from ml_switcheroo_compiler.core.dtype import DType as CompilerCoreDType
+from ml_switcheroo_compiler.core.tensor import Tensor as CompilerTensor
+from ml_switcheroo_compiler.core.tensor import TensorConfig as CompilerTensorConfig
+from ml_switcheroo_compiler.ops import array as _compiler_array
+from ml_switcheroo_ir import (
+    AttributeValue,
+    Err,
+    LogicalGraph,
+    LogicalNode,
+    Ok,
+    Result,
+    TensorSpec,
+)
 from ml_switcheroo_ir.types import DType
+from zero_jax.numpy import ndarray as JaxArray
 
-Scalar = Union[int, float, bool]
+from zero_pax._errors import (
+    DTypeResolutionDomainFault,
+    IndexSpecDomainFault,
+    ShapeBroadcastDomainFault,
+    ZeroPaxDomainError,
+    raise_pax_boundary,
+    raise_pax_domain_error,
+)
+
+Scalar: TypeAlias = int | float | bool
 _R_co = TypeVar("_R_co", covariant=True)
+
+
+@runtime_checkable
+class SliceProtocol(Protocol):
+    """Structural protocol representing a Python `slice` object without implicit `Any` parameters."""
+
+    def indices(self, length: int) -> tuple[int, int, int]:
+        """Compute concrete `(start, stop, step)` bounds for a sequence of `length`.
+
+        Args:
+            length: Target axis dimension length.
+
+        Returns:
+            Concrete `(start, stop, step)` integer triple.
+        """
 
 
 @runtime_checkable
@@ -71,34 +106,18 @@ class TypedVariadicCallable(Protocol[_R_co]):
         """
 
 
-if typing.TYPE_CHECKING:
-    NestedSequence = Union[Scalar, Sequence["NestedSequence"]]
-    TensorOrScalar = Union[
-        "Tensor",
-        Scalar,
-        str,
-        None,
-        DType,
-        ToListProtocol,
-        FunctionType,
-        BuiltinFunctionType,
-        MethodType,
-        VariadicCallableProtocol,
-        TypedVariadicCallable["TensorOrScalar"],
-        Sequence["TensorOrScalar"],
-        Mapping[str, "TensorOrScalar"],
-    ]
-    SliceAtom = slice[int | None, int | None, int | None]
-    IndexAtom = Union[int, SliceAtom, "builtins.ellipsis", None, "Tensor", Sequence[int]]
-    _TensorBase = float
-else:
-    NestedSequence = AttributeValue
-    TensorOrScalar = AttributeValue
-    SliceAtom = slice
-    IndexAtom = Union[int, slice, "builtins.ellipsis", None, "Tensor", Sequence[int]]
-    _TensorBase = ToListProtocol
+_ElemT = TypeVar("_ElemT")
 
-IndexSpec = Union[IndexAtom, tuple[IndexAtom, ...]]
+NestedSequence: TypeAlias = (
+    Scalar
+    | Sequence[Scalar]
+    | Sequence[Sequence[Scalar]]
+    | Sequence[Sequence[Sequence[Scalar]]]
+    | Sequence[Sequence[Sequence[Sequence[Scalar]]]]
+    | Sequence[Sequence[Sequence[Sequence[Sequence[Scalar]]]]]
+    | Sequence[Sequence[Sequence[Sequence[Sequence[Sequence[Scalar]]]]]]
+)
+SliceAtom: TypeAlias = SliceProtocol
 
 _EAGER_MODE: bool = True
 _ACTIVE_GRAPH: LogicalGraph = LogicalGraph(name="ZeroPaxGraph")
@@ -137,6 +156,48 @@ _DTYPE_ALIASES: Mapping[str, DType] = {
     "bool_": DType.bool,
 }
 
+_IR_TO_COMPILER_DTYPE: Mapping[DType, CompilerCoreDType] = {
+    DType.float64: CompilerCoreDType.float64,
+    DType.float32: CompilerCoreDType.float32,
+    DType.float16: CompilerCoreDType.float16,
+    DType.bfloat16: CompilerCoreDType.bfloat16,
+    DType.int64: CompilerCoreDType.int64,
+    DType.int32: CompilerCoreDType.int32,
+    DType.int16: CompilerCoreDType.int16,
+    DType.int8: CompilerCoreDType.int8,
+    DType.uint64: CompilerCoreDType.uint64,
+    DType.uint32: CompilerCoreDType.uint32,
+    DType.uint16: CompilerCoreDType.uint16,
+    DType.uint8: CompilerCoreDType.uint8,
+    DType.bool: CompilerCoreDType.bool,
+}
+
+
+def resolve_dtype_result(dtype: DType | str | None) -> Result[ZeroPaxDomainError, DType | None]:
+    """Resolve an optional `DType` or string name into a total `Result` over `ml_switcheroo_ir.DType`.
+
+    Args:
+        dtype: Optional `DType` enum or string name (e.g. `'float32'`, `'bfloat16'`).
+
+    Returns:
+        `Ok(DType | None)` on valid dtype tokens, or `Err(DTypeResolutionDomainFault)`.
+    """
+    if dtype is None:
+        return Ok(None)
+    if isinstance(dtype, DType):
+        return Ok(dtype)
+    normalized = dtype.strip().lower().removeprefix("dtype.")
+    if normalized in _DTYPE_BY_NAME:
+        return Ok(_DTYPE_BY_NAME[normalized])
+    if normalized in _DTYPE_ALIASES:
+        return Ok(_DTYPE_ALIASES[normalized])
+    return Err(
+        DTypeResolutionDomainFault(
+            raw_dtype=dtype,
+            detail=f"Unsupported dtype: {dtype!r}",
+        )
+    )
+
 
 def resolve_dtype(dtype: DType | str | None) -> DType | None:
     """Resolve an optional `DType` or string name into an `ml_switcheroo_ir` `DType`.
@@ -146,20 +207,8 @@ def resolve_dtype(dtype: DType | str | None) -> DType | None:
 
     Returns:
         Resolved `DType` enum member, or `None` if `dtype` is `None`.
-
-    Raises:
-        ValueError: If `dtype` is a string that does not match any supported `DType`.
     """
-    if dtype is None:
-        return None
-    if isinstance(dtype, DType):
-        return dtype
-    normalized = dtype.strip().lower()
-    if normalized in _DTYPE_BY_NAME:
-        return _DTYPE_BY_NAME[normalized]
-    if normalized in _DTYPE_ALIASES:
-        return _DTYPE_ALIASES[normalized]
-    raise ValueError(f"Unsupported dtype: {dtype!r}")
+    return raise_pax_boundary(resolve_dtype_result(dtype))
 
 
 def set_eager_mode(enabled: bool = True) -> bool:
@@ -238,7 +287,7 @@ def register_graph_input(
     name: str | None = None,
     metadata: Mapping[str, AttributeValue] | None = None,
 ) -> Tensor:
-    """Register `tensor` as a `GraphInput` node in the active `LogicalGraph` when tracing is active.
+    """Register `tensor` as an `Input` node in the active `LogicalGraph` when tracing is active.
 
     Args:
         tensor: Parameter or input `Tensor` to register.
@@ -399,6 +448,46 @@ def _compute_strides(shape: tuple[int, ...]) -> tuple[int, ...]:
     return tuple(strides)
 
 
+def broadcast_shapes_result(
+    shape_a: tuple[int, ...],
+    shape_b: tuple[int, ...],
+) -> Result[ZeroPaxDomainError, tuple[int, ...]]:
+    """Compute the broadcasted shape of `shape_a` and `shape_b` as a total `Result`.
+
+    Args:
+        shape_a: First shape tuple.
+        shape_b: Second shape tuple.
+
+    Returns:
+        `Ok(broadcast_shape)` or `Err(ShapeBroadcastDomainFault)`.
+    """
+    len_a = len(shape_a)
+    len_b = len(shape_b)
+    max_len = _int_max(len_a, len_b)
+    padded_a = (1,) * (max_len - len_a) + shape_a
+    padded_b = (1,) * (max_len - len_b) + shape_b
+    result: list[int] = []
+    for dim_a, dim_b in zip(padded_a, padded_b, strict=True):
+        if dim_a == dim_b:
+            result.append(dim_a)
+        elif dim_a == 1:
+            result.append(dim_b)
+        elif dim_b == 1:
+            result.append(dim_a)
+        else:
+            return Err(
+                ShapeBroadcastDomainFault(
+                    lhs_shape=shape_a,
+                    rhs_shape=shape_b,
+                    operation="broadcast_shapes",
+                    detail=(
+                        f"Operands could not be broadcast together with shapes {shape_a} {shape_b}"
+                    ),
+                )
+            )
+    return Ok(tuple(result))
+
+
 def _broadcast_shapes(shape_a: tuple[int, ...], shape_b: tuple[int, ...]) -> tuple[int, ...]:
     """Compute the broadcasted shape of `shape_a` and `shape_b` under NumPy rules.
 
@@ -408,28 +497,8 @@ def _broadcast_shapes(shape_a: tuple[int, ...], shape_b: tuple[int, ...]) -> tup
 
     Returns:
         Broadcasted shape tuple.
-
-    Raises:
-        ValueError: If `shape_a` and `shape_b` cannot be broadcast together.
     """
-    len_a = len(shape_a)
-    len_b = len(shape_b)
-    max_len = _int_max(len_a, len_b)
-    padded_a = (1,) * (max_len - len_a) + shape_a
-    padded_b = (1,) * (max_len - len_b) + shape_b
-    result: list[int] = []
-    for dim_a, dim_b in zip(padded_a, padded_b):
-        if dim_a == dim_b:
-            result.append(dim_a)
-        elif dim_a == 1:
-            result.append(dim_b)
-        elif dim_b == 1:
-            result.append(dim_a)
-        else:
-            raise ValueError(
-                f"Operands could not be broadcast together with shapes {shape_a} {shape_b}"
-            )
-    return tuple(result)
+    return raise_pax_boundary(broadcast_shapes_result(shape_a, shape_b))
 
 
 def _broadcast_flat(tensor: Tensor, target_shape: tuple[int, ...]) -> tuple[float, ...]:
@@ -441,9 +510,6 @@ def _broadcast_flat(tensor: Tensor, target_shape: tuple[int, ...]) -> tuple[floa
 
     Returns:
         Flat tuple of floats of length `_shape_size(target_shape)`.
-
-    Raises:
-        ValueError: If `tensor.shape` cannot be broadcast to `target_shape`.
     """
     src_shape = tensor.shape
     if src_shape == target_shape:
@@ -458,12 +524,26 @@ def _broadcast_flat(tensor: Tensor, target_shape: tuple[int, ...]) -> tuple[floa
     ndim_target = len(target_shape)
     ndim_src = len(src_shape)
     if ndim_src > ndim_target:
-        raise ValueError(f"Cannot broadcast shape {src_shape} to smaller rank {target_shape}")
+        raise_pax_domain_error(
+            ShapeBroadcastDomainFault(
+                lhs_shape=src_shape,
+                rhs_shape=target_shape,
+                operation="broadcast_to",
+                detail=f"Cannot broadcast shape {src_shape} to smaller rank {target_shape}",
+            )
+        )
 
     padded_src = (1,) * (ndim_target - ndim_src) + src_shape
-    for s_dim, t_dim in zip(padded_src, target_shape):
+    for s_dim, t_dim in zip(padded_src, target_shape, strict=True):
         if s_dim != t_dim and s_dim != 1:
-            raise ValueError(f"Cannot broadcast shape {src_shape} to {target_shape}")
+            raise_pax_domain_error(
+                ShapeBroadcastDomainFault(
+                    lhs_shape=src_shape,
+                    rhs_shape=target_shape,
+                    operation="broadcast_to",
+                    detail=f"Cannot broadcast shape {src_shape} to {target_shape}",
+                )
+            )
 
     raw_strides = _compute_strides(padded_src)
     eff_strides = tuple(0 if padded_src[i] == 1 else raw_strides[i] for i in range(ndim_target))
@@ -471,14 +551,14 @@ def _broadcast_flat(tensor: Tensor, target_shape: tuple[int, ...]) -> tuple[floa
     out: list[float] = []
     for coords in itertools.product(*(range(d) for d in target_shape)):
         flat_idx = 0
-        for c, st in zip(coords, eff_strides):
+        for c, st in zip(coords, eff_strides, strict=True):
             flat_idx += c * st
         out.append(src_flat[flat_idx])
     return tuple(out)
 
 
 def _flatten_nested(val: TensorOrScalar) -> tuple[tuple[float, ...], tuple[int, ...]]:
-    """Flatten a scalar, nested sequence, `ToListProtocol`, or `Tensor` into `(flat_tuple, shape)`.
+    """Flatten a scalar, nested sequence, `JaxArray`, `CompilerTensor`, or `Tensor` into `(flat_tuple, shape)`.
 
     Args:
         val: Input tensor, scalar, external array, or nested sequence.
@@ -488,6 +568,12 @@ def _flatten_nested(val: TensorOrScalar) -> tuple[tuple[float, ...], tuple[int, 
     """
     if isinstance(val, Tensor):
         return val.flat_data, val.shape
+    if isinstance(val, JaxArray):
+        flat_jax, _ = _flatten_nested(val.tolist())
+        return flat_jax, tuple(int(d) for d in val.shape)
+    if isinstance(val, CompilerTensor):
+        flat_comp, _ = _flatten_nested(JaxArray(val).tolist())
+        return flat_comp, tuple(int(d) for d in val.shape)
     if isinstance(val, (int, float, bool)):
         return (float(val),), ()
     if isinstance(val, ToListProtocol):
@@ -514,6 +600,22 @@ def _flatten_nested(val: TensorOrScalar) -> tuple[tuple[float, ...], tuple[int, 
     return tuple(combined), (len(seq_items),) + resolved_sub
 
 
+def _chunk_sequence(items: Sequence[_ElemT], width: int) -> list[list[_ElemT]]:
+    """Partition `items` into contiguous sublists of length `width`.
+
+    Args:
+        items: Flat sequence of elements to partition.
+        width: Target sublist width (`0` produces empty sublists).
+
+    Returns:
+        List of `list[_ElemT]` chunks.
+    """
+    if width <= 0:
+        return []
+    count = len(items) // width
+    return [list(items[i * width : (i + 1) * width]) for i in range(count)]
+
+
 def _unflatten_nested(
     flat: tuple[float, ...],
     shape: tuple[int, ...],
@@ -523,42 +625,50 @@ def _unflatten_nested(
 
     Args:
         flat: Flat tuple of float elements.
-        shape: Shape tuple.
+        shape: Shape tuple (0D through 6D).
         dtype: Data type controlling scalar representation (`bool`, `int`, or `float`).
 
     Returns:
         Scalar if `shape == ()`, otherwise nested list of elements matching `dtype`.
     """
-    if not shape:
-        raw_val = flat[0] if flat else 0.0
-        if dtype == DType.bool:
-            return bool(raw_val != 0.0)
-        if dtype in _INTEGER_DTYPES:
-            return int(raw_val)
-        return raw_val
-    if len(shape) == 1:
-        if dtype == DType.bool:
-            return [bool(v != 0.0) for v in flat[: shape[0]]]
-        if dtype in _INTEGER_DTYPES:
-            return [int(v) for v in flat[: shape[0]]]
-        return list(flat[: shape[0]])
-    step = _shape_size(shape[1:])
-    return [
-        _unflatten_nested(flat[i * step : (i + 1) * step], shape[1:], dtype=dtype)
-        for i in range(shape[0])
-    ]
+    total = _shape_size(shape)
+    if dtype == DType.bool:
+        scalars: list[Scalar] = [bool(v != 0.0) for v in flat[:total]]
+        zero_scalar: Scalar = False
+    elif dtype in _INTEGER_DTYPES:
+        scalars = [int(v) for v in flat[:total]]
+        zero_scalar = 0
+    else:
+        scalars = list(flat[:total])
+        zero_scalar = 0.0
+
+    rank = len(shape)
+    if rank == 0:
+        return scalars[0] if scalars else zero_scalar
+    if rank == 1:
+        return scalars
+    if total == 0:
+        empty_leaf: list[Scalar] = []
+        if shape[-1] == 0 and rank == 2:
+            return [list(empty_leaf) for _ in range(shape[0])]
+        return []
+    lvl2 = _chunk_sequence(scalars, shape[-1])
+    if rank == 2:
+        return lvl2
+    lvl3 = _chunk_sequence(lvl2, shape[-2])
+    if rank == 3:
+        return lvl3
+    lvl4 = _chunk_sequence(lvl3, shape[-3])
+    if rank == 4:
+        return lvl4
+    lvl5 = _chunk_sequence(lvl4, shape[-4])
+    if rank == 5:
+        return lvl5
+    return _chunk_sequence(lvl5, shape[-5])
 
 
-class Tensor(_TensorBase):
-    """Pure-Python multi-dimensional tensor backed by flat float storage and `ml_switcheroo_ir.DType`.
-
-    Attributes:
-        _flat: Immutable tuple of numeric element values in row-major order.
-        _shape: Tuple of non-negative integer dimensions.
-        _dtype: `ml_switcheroo_ir.DType` descriptor.
-        _buf: Contiguous C-float `array.array` buffer providing zero-copy `__array_interface__` in tests.
-        _node_id: Optional `ml_switcheroo_ir.LogicalNode` identifier when traced in non-eager mode.
-    """
+class Tensor:
+    """Pure-Python multi-dimensional tensor backed by flat storage, `ml_switcheroo_ir.DType`, and `zero_jax` bridges."""
 
     def __init__(
         self,
@@ -583,6 +693,59 @@ class Tensor(_TensorBase):
         )
         self._flat: tuple[float, ...] = tuple(self._buf) if raw_floats else ()
         self._node_id: str | None = node_id
+
+    @classmethod
+    def from_compiler_tensor(cls, tensor: CompilerTensor) -> Tensor:
+        """Construct a `Tensor` from a `ml_switcheroo_compiler.Tensor`.
+
+        Args:
+            tensor: Source compiler `Tensor`.
+
+        Returns:
+            Equivalent `zero_pax.Tensor` preserving shape, dtype, and values.
+        """
+        dt_res = resolve_dtype_result(tensor.dtype.value)
+        ir_dt = (
+            dt_res.value if isinstance(dt_res, Ok) and dt_res.value is not None else DType.float32
+        )
+        flat_vals, _ = _flatten_nested(JaxArray(tensor).tolist())
+        return cls(flat_vals, tuple(int(d) for d in tensor.shape), dtype=ir_dt)
+
+    @classmethod
+    def from_jax(cls, array: JaxArray) -> Tensor:
+        """Construct a `Tensor` from a `zero_jax.numpy.ndarray`.
+
+        Args:
+            array: Source `zero_jax` array.
+
+        Returns:
+            Equivalent `zero_pax.Tensor` preserving shape, dtype, and values.
+        """
+        dt_res = resolve_dtype_result(str(array.dtype))
+        ir_dt = (
+            dt_res.value if isinstance(dt_res, Ok) and dt_res.value is not None else DType.float32
+        )
+        flat_vals, _ = _flatten_nested(array.tolist())
+        return cls(flat_vals, tuple(int(d) for d in array.shape), dtype=ir_dt)
+
+    def to_compiler_tensor(self) -> CompilerTensor:
+        """Convert this `Tensor` into a `ml_switcheroo_compiler.Tensor`.
+
+        Returns:
+            Compiler `Tensor` with matching shape, dtype, and values.
+        """
+        comp_dt = _IR_TO_COMPILER_DTYPE.get(self._dtype, CompilerCoreDType.float32)
+        if len(self._flat) == 0:
+            return CompilerTensor([], CompilerTensorConfig(shape=self._shape, dtype=comp_dt))
+        return _compiler_array(self.tolist(), dtype=comp_dt)
+
+    def to_jax(self) -> JaxArray:
+        """Convert this `Tensor` into a `zero_jax.numpy.ndarray`.
+
+        Returns:
+            `zero_jax` array wrapping the corresponding compiler `Tensor`.
+        """
+        return JaxArray(self.to_compiler_tensor())
 
     @property
     def node_id(self) -> str | None:
@@ -736,12 +899,16 @@ class Tensor(_TensorBase):
 
         Returns:
             Leading dimension `self._shape[0]`.
-
-        Raises:
-            TypeError: If the tensor is 0-dimensional.
         """
         if not self._shape:
-            raise TypeError("len() of unsized 0D tensor")
+            raise_pax_domain_error(
+                IndexSpecDomainFault(
+                    index_repr="len()",
+                    shape=self._shape,
+                    detail="len() of unsized 0D tensor",
+                    is_type_error=True,
+                )
+            )
         return self._shape[0]
 
     def __iter__(self) -> Iterator[Tensor]:
@@ -749,12 +916,16 @@ class Tensor(_TensorBase):
 
         Yields:
             Sub-tensors along axis 0.
-
-        Raises:
-            TypeError: If the tensor is 0-dimensional.
         """
         if not self._shape:
-            raise TypeError("iteration over a 0-d tensor")
+            raise_pax_domain_error(
+                IndexSpecDomainFault(
+                    index_repr="iter()",
+                    shape=self._shape,
+                    detail="iteration over a 0-d tensor",
+                    is_type_error=True,
+                )
+            )
         for idx in range(self._shape[0]):
             yield self[idx]
 
@@ -777,17 +948,10 @@ class Tensor(_TensorBase):
 
         Returns:
             Indexed or sliced `Tensor`.
-
-        Raises:
-            IndexError: If an integer index is out of bounds for its axis.
         """
         items: list[IndexAtom] = list(key) if isinstance(key, tuple) else [key]
 
-        # Handle integer Tensor / Sequence fancy indexing on axis 0 (e.g. table[ids])
-        if len(items) == 1 and (
-            isinstance(items[0], Tensor)
-            or (isinstance(items[0], Sequence) and not isinstance(items[0], str))
-        ):
+        if len(items) == 1 and isinstance(items[0], (Tensor, Sequence)):
             idx_tensor = asarray(items[0])
             axis0_len = self._shape[0] if self._shape else 1
             sub_shape = self._shape[1:]
@@ -798,8 +962,13 @@ class Tensor(_TensorBase):
                 if i_val < 0:
                     i_val += axis0_len
                 if i_val < 0 or i_val >= axis0_len:
-                    raise IndexError(
-                        f"Index {i_val} out of bounds for axis 0 with size {axis0_len}"
+                    raise_pax_domain_error(
+                        IndexSpecDomainFault(
+                            index_repr=str(i_val),
+                            shape=self._shape,
+                            detail=f"Index {i_val} out of bounds for axis 0 with size {axis0_len}",
+                            is_index_error=True,
+                        )
                     )
                 start = i_val * sub_size
                 gathered.extend(self._flat[start : start + sub_size])
@@ -811,7 +980,6 @@ class Tensor(_TensorBase):
                 attributes={"axis": 0},
             )
 
-        # Expand Ellipsis
         non_none_count = _int_sum(1 for it in items if it is not None and it is not Ellipsis)
         expanded: list[IndexAtom] = []
         for it in items:
@@ -838,13 +1006,20 @@ class Tensor(_TensorBase):
                 dim_len = self._shape[cur_axis]
                 norm_i = it + dim_len if it < 0 else it
                 if norm_i < 0 or norm_i >= dim_len:
-                    raise IndexError(
-                        f"Index {it} is out of bounds for axis {cur_axis} with size {dim_len}"
+                    raise_pax_domain_error(
+                        IndexSpecDomainFault(
+                            index_repr=str(it),
+                            shape=self._shape,
+                            detail=(
+                                f"Index {it} is out of bounds for axis {cur_axis} with size {dim_len}"
+                            ),
+                            is_index_error=True,
+                        )
                     )
                 axis_ranges.append((norm_i,))
                 src_axis_for_range.append(cur_axis)
                 cur_axis += 1
-            elif isinstance(it, slice):
+            elif isinstance(it, SliceProtocol):
                 dim_len = self._shape[cur_axis]
                 rng = range(*it.indices(dim_len))
                 axis_ranges.append(rng)
@@ -873,7 +1048,7 @@ class Tensor(_TensorBase):
         result_flat: list[float] = []
         for coord in itertools.product(*axis_ranges):
             flat_idx = 0
-            for c_val, s_ax in zip(coord, src_axis_for_range):
+            for c_val, s_ax in zip(coord, src_axis_for_range, strict=True):
                 flat_idx += c_val * src_strides[s_ax]
             result_flat.append(self._flat[flat_idx])
 
@@ -1195,6 +1370,32 @@ class Tensor(_TensorBase):
         )
 
 
+TensorAtom: TypeAlias = (
+    Tensor
+    | JaxArray
+    | CompilerTensor
+    | Scalar
+    | str
+    | None
+    | DType
+    | ToListProtocol
+    | FunctionType
+    | BuiltinFunctionType
+    | MethodType
+)
+TensorOrScalar: TypeAlias = (
+    TensorAtom
+    | VariadicCallableProtocol
+    | TypedVariadicCallable[TensorAtom]
+    | NestedSequence
+    | Sequence[TensorAtom]
+    | Sequence[Sequence[TensorAtom]]
+    | Mapping[str, TensorAtom]
+)
+IndexAtom: TypeAlias = int | SliceAtom | EllipsisType | None | Tensor | Sequence[int]
+IndexSpec: TypeAlias = IndexAtom | tuple[IndexAtom, ...]
+
+
 def sum_non_none(items: Sequence[IndexAtom]) -> int:
     """Count how many index atoms in `items` are not `None`.
 
@@ -1375,7 +1576,7 @@ def _binary_elementwise(
     flat_b = _broadcast_flat(tb, target_shape)
     out_dtype = dtype if dtype is not None else _promote_dtypes(ta.dtype, tb.dtype)
     out = Tensor(
-        [fn(va, vb) for va, vb in zip(flat_a, flat_b)],
+        [fn(va, vb) for va, vb in zip(flat_a, flat_b, strict=True)],
         target_shape,
         dtype=out_dtype,
     )
@@ -1397,10 +1598,10 @@ def _normalize_shape(shape: int | Sequence[int]) -> tuple[int, ...]:
 
 
 def asarray(x: TensorOrScalar, dtype: DType | str | None = None) -> Tensor:
-    """Convert `x` into a pure-Python `Tensor`.
+    """Convert `x` into a pure-Python `Tensor` (natively accepting `JaxArray` and `CompilerTensor`).
 
     Args:
-        x: Input tensor, scalar, sequence, or array-like object.
+        x: Input tensor, `zero_jax` array, compiler tensor, scalar, sequence, or array-like value.
         dtype: Optional target `DType` or string name.
 
     Returns:
@@ -1411,6 +1612,20 @@ def asarray(x: TensorOrScalar, dtype: DType | str | None = None) -> Tensor:
         if resolved is None or x.dtype == resolved:
             return x
         return x.astype(resolved)
+    if isinstance(x, JaxArray):
+        converted = Tensor.from_jax(x)
+        return (
+            converted
+            if (resolved is None or converted.dtype == resolved)
+            else converted.astype(resolved)
+        )
+    if isinstance(x, CompilerTensor):
+        converted = Tensor.from_compiler_tensor(x)
+        return (
+            converted
+            if (resolved is None or converted.dtype == resolved)
+            else converted.astype(resolved)
+        )
     flat, shape = _flatten_nested(x)
     return Tensor(flat, shape, dtype=resolved)
 
@@ -1424,9 +1639,6 @@ def reshape(x: TensorOrScalar, newshape: Sequence[int]) -> Tensor:
 
     Returns:
         Reshaped `Tensor`.
-
-    Raises:
-        ValueError: If `newshape` is incompatible with `x.size`.
     """
     t = asarray(x)
     raw_dims = [int(d) for d in newshape]
@@ -1440,7 +1652,14 @@ def reshape(x: TensorOrScalar, newshape: Sequence[int]) -> Tensor:
         raw_dims[neg_indices[0]] = inferred
     target_shape = tuple(raw_dims)
     if _shape_size(target_shape) != t.size:
-        raise ValueError(f"Cannot reshape tensor of size {t.size} into shape {target_shape}")
+        raise_pax_domain_error(
+            ShapeBroadcastDomainFault(
+                lhs_shape=t.shape,
+                rhs_shape=target_shape,
+                operation="reshape",
+                detail=f"Cannot reshape tensor of size {t.size} into shape {target_shape}",
+            )
+        )
     out = Tensor(t.flat_data, target_shape, dtype=t.dtype)
     return _record_ir_op("Reshape", (t,), out, attributes={"shape": list(target_shape)})
 

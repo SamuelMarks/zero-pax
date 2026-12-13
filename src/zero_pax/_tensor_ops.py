@@ -8,6 +8,11 @@ from collections.abc import Sequence
 
 from ml_switcheroo_ir.types import DType
 
+from zero_pax._errors import (
+    LayerParameterDomainFault,
+    ShapeBroadcastDomainFault,
+    raise_pax_domain_error,
+)
 from zero_pax._tensor_core import (
     IndexAtom,
     IndexSpec,
@@ -133,7 +138,7 @@ def ones_like(x: TensorOrScalar, dtype: DType | str | None = None) -> Tensor:
 
 def full(
     shape: int | Sequence[int],
-    fill_value: float,
+    fill_value: float | int | Tensor,
     dtype: DType | str | None = None,
 ) -> Tensor:
     """Create a tensor of `shape` filled with `fill_value`.
@@ -286,9 +291,6 @@ def split(
 
     Returns:
         List of split `Tensor` objects.
-
-    Raises:
-        ValueError: If `indices_or_sections` is an integer that does not evenly divide the axis.
     """
     t = asarray(x)
     ndim = t.ndim
@@ -297,8 +299,15 @@ def split(
 
     if isinstance(indices_or_sections, int):
         if axis_len % indices_or_sections != 0:
-            raise ValueError(
-                f"array split does not result in an equal division: {axis_len} % {indices_or_sections}"
+            raise_pax_domain_error(
+                ShapeBroadcastDomainFault(
+                    lhs_shape=t.shape,
+                    rhs_shape=(indices_or_sections,),
+                    operation="split",
+                    detail=(
+                        f"array split does not result in an equal division: {axis_len} % {indices_or_sections}"
+                    ),
+                )
             )
         sec_size = axis_len // indices_or_sections
         bounds = [i * sec_size for i in range(indices_or_sections + 1)]
@@ -343,13 +352,16 @@ def pad(
 
     Returns:
         Padded `Tensor`.
-
-    Raises:
-        ValueError: If `mode` is not `'constant'` or `'edge'`.
     """
     norm_mode = mode.strip().lower()
     if norm_mode not in ("constant", "edge"):
-        raise ValueError(f"Unsupported pad mode {mode!r}; expected 'constant' or 'edge'.")
+        raise_pax_domain_error(
+            LayerParameterDomainFault(
+                layer_name="pad",
+                param_name="mode",
+                constraint=f"Unsupported pad mode {mode!r}; expected 'constant' or 'edge'.",
+            )
+        )
     t = asarray(x)
     pads = [(int(b), int(a)) for b, a in pad_width]
     out_shape = tuple(t.shape[i] + pads[i][0] + pads[i][1] for i in range(t.ndim))
@@ -438,7 +450,7 @@ def where(condition: TensorOrScalar, x: TensorOrScalar, y: TensorOrScalar) -> Te
     flat_c = _broadcast_flat(tc, target_shape)
     flat_x = _broadcast_flat(tx, target_shape)
     flat_y = _broadcast_flat(ty, target_shape)
-    out_flat = [vx if vc != 0.0 else vy for vc, vx, vy in zip(flat_c, flat_x, flat_y)]
+    out_flat = [vx if vc != 0.0 else vy for vc, vx, vy in zip(flat_c, flat_x, flat_y, strict=True)]
     out = Tensor(out_flat, target_shape, dtype=tx.dtype)
     return _record_ir_op("Where", (tc, tx, ty), out)
 

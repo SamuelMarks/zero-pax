@@ -761,7 +761,7 @@ class StackedTransformer(BasePraxisLayer):
     num_experts: int = 0
     num_groups: int = 1
     min_group_size: int | None = None
-    moe_layers: Sequence[int] | None = None
+    moe_layers: Sequence[int] | None = ()
     ngrammer_tpls: Sequence[LayerTpl] | None = None
     remat: bool = False
     residual_droppath_prob: float = 0.0
@@ -1653,8 +1653,10 @@ class BertModel(BasePraxisLayer):
                 self.mlm_augmenter_tpl,
                 MaskedLmDataAugmenter(mask_token_id=self.mask_token_id),
             )
-            aug_res = aug(x)
-            x = aug_res[0] if isinstance(aug_res, tuple) else aug_res
+            if isinstance(aug, MaskedLmDataAugmenter):
+                x, _ = aug(x)
+            else:
+                x = aug(x)
         if self.label_smoothing_prob is not None or self.nsp_weight != 0.0:
             self.register_parameter("bert_loss_meta", float(self.nsp_weight))
 

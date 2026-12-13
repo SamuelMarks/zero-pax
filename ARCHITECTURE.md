@@ -8,7 +8,7 @@
 
 The Abstract ML Compiler ecosystem is designed to solve the $N \times M$ translation problem in Machine Learning. Instead of writing bespoke translators for every framework (JAX, PyTorch, Keras) to every target (WASM, WebGPU, TensorRT), we trace $N$ frontends into a strictly defined Intermediate Representation (IR), which is then consumed by $M$ backends.
 
-This achieves a source-to-source and source-to-browser compilation pipeline utilizing **strictly zero external execution dependencies** (relying solely on the Python Standard Library, `pydantic`, and `ml-switcheroo-ir` for pure-Python eager evaluations).
+This achieves a source-to-source and source-to-browser compilation pipeline utilizing **strictly zero external C/C++ execution dependencies** (relying solely on the Python Standard Library, `pydantic`, `ml-switcheroo-ir` `v0.0.9`, `ml-switcheroo-compiler` `v0.0.4`, and the pure-Python `zero-{jax,chex,optax,orbax,grain}` ecosystem).
 
 ## Ecosystem Repository Taxonomy
 
@@ -64,6 +64,11 @@ graph TD
     ZT -->|Depends On| COMP
     ZM -->|Depends On| COMP
     ZPX -->|Depends On| COMP
+    ZPX -->|Depends On| ZJ
+    ZPX -->|Depends On| ZC
+    ZPX -->|Depends On| ZO
+    ZPX -->|Depends On| ZOB
+    ZPX -->|Depends On| ZG
     
     ZZ -.->|Tests| ZF
     ZZ -.->|Tests| ZP
@@ -132,3 +137,19 @@ sequenceDiagram
 
 ### Trace-to-AST Linking
 To provide clear error messages and allow for framework-specific syntactic rewrites, the compiler dynamically links trace operations to the original Python syntax trees. Leveraging `inspect.currentframe()`, every `LogicalNode` emitted into the IR captures a `source_ast_ref` binding it back to the exact file path, line number, and AST ID in the user's source code.
+
+---
+
+## `zero-pax` Haskell-Inspired Algebraic Spine & `zero-*` Ecosystem Integration
+
+Internally, `zero-pax` organizes its pure-Python implementation around an algebraic typing spine (`zero_pax._algebra`) while keeping the public `praxis` / `paxml` API 100% compatible with upstream `pax_v1.4.0`:
+
+- **Closed Domain Error Algebra (`zero_pax._errors`, `zero_pax._algebra.errors`)**: All domain failures inhabit the 12-variant `ZeroPaxDomainError` union eliminated via total `fold_zero_pax_error` (`assert_never`) and projected at public API boundaries into the unified `ZeroPaxError` exception hierarchy (`ZeroPaxValueError`, `ZeroPaxTypeError`, `ZeroPaxKeyError`, `ZeroPaxIndexError`, `ZeroPaxRuntimeError`).
+- **Refined `NewType` Identifiers (`zero_pax._algebra.identifiers`)**: Smart constructors (`CanonicalAxis`, `ValidatedShape`, `PositiveDim`, `NonNegativeStep`, `ProbabilityRate`, `LayerScopeName`) return `Result` / `Validation[NonEmpty[ZeroPaxDomainError], ...]` and carry explicit `Eq`, `Ord`, and `HashableWitness` dictionaries.
+- **Compiler Dialect & Phase-Indexed Graph Proofs (`zero_pax._algebra.dialect`, `zero_pax._algebra.witnesses`)**: `ZERO_PAX_DIALECT_CONTRACT` certifies round-trip `Iso` and `Codec` laws (`verify_zero_pax_dialect_contract()`), `BASE_PARAMETER_PYTREE_TYPECLASS` registers `BaseParameter` with `ml-switcheroo-compiler` and `zero-jax`, and traced Praxis graphs advance through `ProvenGraph[AcyclicSortedPhase -> AcyclicAndSchemaPhase -> AcyclicSchemaShardingPhase]` into immutable `FrozenLogicalGraph` values.
+- **Deep `zero-{jax,chex,optax,orbax,grain}` Integration (`zero_pax.praxis.{sharding,trees}`, `zero_pax.paxml`)**:
+  - `zero-jax`: Mesh/PartitionSpec/NamedSharding lowering (`praxis/sharding.py`), `checkpoint`/`remat` autodiff policy resolution, `PyTree` parameter extraction/binding, and `jit`/`value_and_grad` differentiation (`praxis/trees.py`).
+  - `zero-chex`: Shape, rank, finiteness, and tree structural/dtype invariants across forward, gradient, optimizer, and checkpoint boundaries.
+  - `zero-optax`: `PaxLearner` learning-rate schedules (`constant`, `linear`, `exponential`, `warmup_cosine`), masked weight decay (`skip_lp_regularization`), gradient norm clipping, and optimizer chains (`adamw`, `adafactor`, `sgd`, `lion`).
+  - `zero-orbax`: Step-managed `PaxCheckpointManager` (`PyTreeCheckpointHandler`, `JsonCheckpointHandler`, `GrainCheckpointHandler`) and `export_pax_model` (`ExportManager` / `JaxModule`).
+  - `zero-grain`: Deterministic `PaxGrainDataPipeline` (`InMemoryDataSource`, `IndexSampler`, `Batch`, `DatasetIterator`) supporting exact mid-epoch checkpoint save and restore inside `PaxTrainer`.

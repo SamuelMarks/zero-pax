@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import builtins
 import itertools
 import math
 from collections.abc import Iterator, Sequence
@@ -11,6 +10,11 @@ import pytest
 
 from zero_pax import _tensor_ops
 from zero_pax.types import DType, Tensor, TensorOrScalar, WeightInit
+
+_py_all = all
+_py_any = any
+_py_max = max
+_py_sum = sum
 
 float32: str = "float32"
 float64: str = "float64"
@@ -97,7 +101,7 @@ def ones_like(x: TensorOrScalar, dtype: DType | str | None = None) -> Tensor:
 
 def full(
     shape: int | Sequence[int],
-    fill_value: float | int,
+    fill_value: float | int | Tensor,
     dtype: DType | str | None = None,
 ) -> Tensor:
     """Create a `Tensor` of `shape` filled with `fill_value`.
@@ -414,7 +418,7 @@ def all(x: TensorOrScalar) -> bool:
         Boolean indicating whether all elements are truthy.
     """
     t = _tensor_ops.asarray(x)
-    return builtins.all(v != 0.0 for v in t.flat_data)
+    return _py_all(v != 0.0 for v in t.flat_data)
 
 
 def any(x: TensorOrScalar) -> bool:
@@ -427,7 +431,7 @@ def any(x: TensorOrScalar) -> bool:
         Boolean indicating whether any element is truthy.
     """
     t = _tensor_ops.asarray(x)
-    return builtins.any(v != 0.0 for v in t.flat_data)
+    return _py_any(v != 0.0 for v in t.flat_data)
 
 
 def isnan(x: TensorOrScalar) -> Tensor:
@@ -467,7 +471,7 @@ def allclose(
     target_shape = _tensor_ops._broadcast_shapes(ta.shape, tb.shape)
     flat_a = _tensor_ops._broadcast_flat(ta, target_shape)
     flat_b = _tensor_ops._broadcast_flat(tb, target_shape)
-    for va, vb in zip(flat_a, flat_b):
+    for va, vb in zip(flat_a, flat_b, strict=True):
         if math.isnan(va) and math.isnan(vb):
             continue
         if math.fabs(va - vb) > atol + rtol * math.fabs(vb):
@@ -500,7 +504,7 @@ def ref_mean(
     out_vals: list[float] = []
     coord_ranges = [range(1) if i == ax else range(d) for i, d in enumerate(t.shape)]
     for base_coord in itertools.product(*coord_ranges):
-        base_idx = builtins.sum(c * s for c, s in zip(base_coord, strides))
+        base_idx = _py_sum(c * s for c, s in zip(base_coord, strides, strict=True))
         acc = math.fsum(flat[base_idx + k * strides[ax]] for k in range(dim_len))
         out_vals.append(acc / float(dim_len))
     return Tensor(out_vals, final_shape, dtype=t.dtype)
@@ -531,7 +535,7 @@ def ref_var(
     out_vals: list[float] = []
     coord_ranges = [range(1) if i == ax else range(d) for i, d in enumerate(t.shape)]
     for base_coord in itertools.product(*coord_ranges):
-        base_idx = builtins.sum(c * s for c, s in zip(base_coord, strides))
+        base_idx = _py_sum(c * s for c, s in zip(base_coord, strides, strict=True))
         vals = [flat[base_idx + k * strides[ax]] for k in range(dim_len)]
         mu = math.fsum(vals) / float(dim_len)
         v_acc = math.fsum((v - mu) * (v - mu) for v in vals) / float(dim_len)
@@ -584,7 +588,7 @@ def ref_softmax(x: TensorOrScalar, axis: int = -1) -> Tensor:
     out_vals: list[float] = []
     for r in range(num_rows):
         row = [flat[r * c_dim + c] for c in range(c_dim)]
-        m = builtins.max(row)
+        m = _py_max(row)
         exps = [math.exp(v - m) for v in row]
         denom = math.fsum(exps)
         out_vals.extend(e / denom for e in exps)
@@ -602,9 +606,7 @@ def ref_log_softmax(x: TensorOrScalar, axis: int = -1) -> Tensor:
         Independent reference log-probability `Tensor`.
     """
     probs = ref_softmax(x, axis=axis)
-    return Tensor(
-        [math.log(builtins.max(p, 1e-12)) for p in probs.flat_data], probs.shape, probs.dtype
-    )
+    return Tensor([math.log(_py_max(p, 1e-12)) for p in probs.flat_data], probs.shape, probs.dtype)
 
 
 def ref_layer_norm(
@@ -703,8 +705,8 @@ def ref_conv2d(
     if padding.upper() == "SAME":
         out_h = (h_in + sh - 1) // sh
         out_w = (w_in + sw - 1) // sw
-        pad_top = builtins.max((out_h - 1) * sh + kh - h_in, 0) // 2
-        pad_left = builtins.max((out_w - 1) * sw + kw - w_in, 0) // 2
+        pad_top = _py_max((out_h - 1) * sh + kh - h_in, 0) // 2
+        pad_left = _py_max((out_w - 1) * sw + kw - w_in, 0) // 2
     else:
         out_h = (h_in - kh) // sh + 1
         out_w = (w_in - kw) // sw + 1
@@ -808,7 +810,7 @@ class _TestingNamespace:
         target_shape = _tensor_ops._broadcast_shapes(ta.shape, td.shape)
         flat_a = _tensor_ops._broadcast_flat(ta, target_shape)
         flat_d = _tensor_ops._broadcast_flat(td, target_shape)
-        for idx, (va, vd) in enumerate(zip(flat_a, flat_d)):
+        for idx, (va, vd) in enumerate(zip(flat_a, flat_d, strict=True)):
             if math.isnan(va) and math.isnan(vd):
                 continue
             if math.fabs(va - vd) > atol + rtol * math.fabs(vd):

@@ -1,9 +1,13 @@
 # API Compliance Declaration
 
-This framework is a zero-dependency pure-Python implementation built over `pydantic` and `ml-switcheroo-ir`.
-All mathematical and layer computations evaluate in pure Python with zero runtime `numpy` dependency.
+`zero-pax` is a pure-Python implementation of Google's Pax / Praxis (`pax_v1.4.0`) built over `pydantic`, `ml-switcheroo-ir` (`v0.0.9`), `ml-switcheroo-compiler` (`v0.0.4`), and the sibling `zero-{jax,chex,optax,orbax,grain}` ecosystem.
+All mathematical, autodiff, data-pipeline, optimizer, and checkpointing computations evaluate in pure Python with zero runtime `numpy` or C/C++ extension dependencies.
 
-- **100% Documentation Coverage**: Maintained.
-- **100% Test Coverage**: Maintained (100% line, branch, and function coverage).
-- **Strong Typing**: Maintained (`mypy --strict`, zero `Any`/`object`/`cast`/reflection hacks).
-- **No Forbidden 3rd Party Dependencies**: Maintained (depends strictly on Python stdlib, `pydantic`, and `ml-switcheroo-ir`).
+- **100% Snapshot API Compliance**: Verified against `ml-ecosystem-snapshots` `v0.0.9` (`pax_v1.4.0.json`, 108/108 `ProvenSnapshot[EnvelopeAndHydratedPhase]` items, module hierarchy, field annotations, defaults, and docstrings).
+- **100% Documentation Coverage**: Maintained across `src/`, `scripts/`, and `tests/` (verified via `interrogate -f 100` and `scripts/check_docstrings.py` for every file, module, class, attribute, function, argument, return/yield, and direct `Raises:`).
+- **100% Test Coverage**: Maintained across `src/zero_pax` and `scripts` (100% function, line, and branch coverage verified via `pytest --cov-branch --cov-fail-under=100` and `scripts/check_function_coverage.py`).
+- **Haskell-Inspired Strong Typing**: Maintained (`mypy --strict`, zero `Any`, zero `object`, zero `cast`, zero `TYPE_CHECKING`, zero `getattr`/`setattr`/`hasattr`/`delattr`/dunder reflection hacks, zero `# type: ignore`, zero `# pragma: no cover`, and a single closed `ZeroPaxDomainError` sum type + `ZeroPaxError` exception hierarchy).
+- **Strict Dependency Policy ("Only Depend If You Use Them")**:
+  - Runtime dependencies (`requirements.txt`): `pydantic`, `ml-switcheroo-ir` (`v0.0.9`), `ml-switcheroo-compiler` (`v0.0.4`), `zero-jax`, `zero-chex`, `zero-optax`, `zero-orbax`, and `zero-grain` (100% bidirectionally verified by `scripts/check_dependencies.py`).
+  - Test/CI dependencies (`requirements-test.txt`): `ml-ecosystem-snapshots` (`v0.0.9`), `cdd-python`, `pytest`, `pytest-cov`, `mypy`, `ruff`, `interrogate`, `build`.
+  - Omitted unused wheels: `ml-switcheroo` (`v0.0.6`) is intentionally omitted because `zero-pax` does not invoke its CST transpiler.

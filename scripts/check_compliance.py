@@ -1,22 +1,47 @@
 #!/usr/bin/env python3
-"""Script to validate zero_pax API, module hierarchy, class, field, type, default, and docstring compliance against ml-ecosystem-snapshots v0.0.5 (pax_v1.4.0.json) and SEMANTIC_PLAN.md."""
+"""Validate zero_pax API, hierarchy, types, defaults, and docstrings against ml-ecosystem-snapshots v0.0.9."""
 
 from __future__ import annotations
 
 import ast
+import importlib.resources
 import inspect
 import json
 import re
 import sys
+from collections.abc import Mapping, Sequence
 from enum import Enum
 from pathlib import Path
 from types import ModuleType
 
-import ml_ecosystem_snapshots
+from ml_ecosystem_snapshots.errors import format_snapshot_error
+from ml_ecosystem_snapshots.models import JsonValue as SnapshotJsonValue
+from ml_ecosystem_snapshots.proofs import (
+    EnvelopeAndHydratedPhase,
+    ProvenSnapshot,
+    prove_envelope_valid,
+    upgrade_to_hydrated,
+)
+from ml_switcheroo_ir import Err, Invalid, Ok, Result
 from pydantic import BaseModel
 
 import zero_pax
 from zero_pax.praxis.layers import EXPORTED_NAMES, LAYER_REGISTRY
+
+RELEASE_SNAPSHOT_FILENAME: str = "pax_v1.4.0.json"
+
+_ENUM_CONSTRUCTOR_PARAMS: frozenset[str] = frozenset(
+    {
+        "args",
+        "kwargs",
+        "module",
+        "names",
+        "qualname",
+        "start",
+        "type",
+        "value",
+    }
+)
 
 
 def _extract_documented_attributes(docstring: str) -> set[str]:
@@ -76,7 +101,7 @@ FORBIDDEN_SIBLING_FRAMEWORKS: tuple[str, ...] = (
 
 
 def _find_snapshot_path(cache_root: Path | None = None) -> Path | None:
-    """Locate `pax_v1.4.0.json` in the local cache or `ml_ecosystem_snapshots` package.
+    """Locate `pax_v1.4.0.json` via `cache_root` or bundled `ml_ecosystem_snapshots` package resources.
 
     Args:
         cache_root: Optional override directory for snapshot lookup.
@@ -84,29 +109,50 @@ def _find_snapshot_path(cache_root: Path | None = None) -> Path | None:
     Returns:
         Path to `pax_v1.4.0.json` if found, otherwise `None`.
     """
-    candidates: list[Path] = []
     if cache_root is not None:
-        candidates.extend(
-            [
-                cache_root / "pax_v1.4.0.json",
-                cache_root / "snapshots" / "pax_v1.4.0.json",
-            ]
-        )
-    else:
-        default_cache = Path.home() / ".cache" / "ml_ecosystem_snapshots"
-        pkg_root = Path(ml_ecosystem_snapshots.__file__).resolve().parent
-        candidates.extend(
-            [
-                default_cache / "pax_v1.4.0.json",
-                default_cache / "snapshots" / "pax_v1.4.0.json",
-                pkg_root / "snapshots" / "pax_v1.4.0.json",
-            ]
-        )
+        for candidate in (
+            cache_root / RELEASE_SNAPSHOT_FILENAME,
+            cache_root / "snapshots" / RELEASE_SNAPSHOT_FILENAME,
+        ):
+            if candidate.is_file():
+                return candidate
+        return None
 
-    for candidate in candidates:
-        if candidate.is_file():
-            return candidate
-    return None
+    resource_path = Path(
+        str(
+            importlib.resources.files("ml_ecosystem_snapshots")
+            .joinpath("snapshots")
+            .joinpath(RELEASE_SNAPSHOT_FILENAME)
+        )
+    )
+    return resource_path if resource_path.is_file() else None
+
+
+def load_proven_pax_snapshot(
+    snapshot_path: Path,
+) -> Result[str, ProvenSnapshot[EnvelopeAndHydratedPhase]]:
+    """Certify `snapshot_path` through `prove_envelope_valid` and `upgrade_to_hydrated`.
+
+    Args:
+        snapshot_path: Filesystem path to `pax_v1.4.0.json`.
+
+    Returns:
+        `Ok(ProvenSnapshot[EnvelopeAndHydratedPhase])` or `Err(diagnostic_message)`.
+    """
+    if not snapshot_path.is_file():
+        return Err(f"Missing snapshot file: {snapshot_path}")
+    raw_payload: dict[str, SnapshotJsonValue] = json.loads(
+        snapshot_path.read_text(encoding="utf-8")
+    )
+    env_val = prove_envelope_valid(raw_payload)
+    if isinstance(env_val, Invalid):
+        reasons = "; ".join(format_snapshot_error(err) for err in env_val.errors.to_tuple())
+        return Err(f"Invalid snapshot envelope in {snapshot_path}: {reasons}")
+    hyd_val = upgrade_to_hydrated(env_val.value)
+    if isinstance(hyd_val, Invalid):
+        reasons = "; ".join(format_snapshot_error(err) for err in hyd_val.errors.to_tuple())
+        return Err(f"Snapshot hydration failed in {snapshot_path}: {reasons}")
+    return Ok(hyd_val.value)
 
 
 def _parse_expected_default(
@@ -124,6 +170,8 @@ def _parse_expected_default(
         return False, None
     if snap_def in ("'```(None)```'", "```(None)```", "None"):
         return True, None
+    if snap_def == "()":
+        return True, ()
     try:
         parsed = ast.literal_eval(snap_def)
         if isinstance(parsed, str):
@@ -181,7 +229,9 @@ def verify_module_hierarchy(
             if part not in member_map:
                 errors.append(f"Missing module hierarchy node: zero_pax.{mod_path} (at {part})")
                 break
-            curr = member_map[part]
+            next_mod = member_map[part]
+            assert isinstance(next_mod, ModuleType)
+            curr = next_mod
 
     top_members = dict(inspect.getmembers(zero_pax))
     praxis_members = dict(inspect.getmembers(zero_pax.praxis))
@@ -193,11 +243,99 @@ def verify_module_hierarchy(
     return errors
 
 
-def verify_snapshot_compliance(snapshot_path: Path) -> list[str]:
-    """Verify that all classes, fields, types, defaults, and docstrings in `snapshot_path` exist in `zero_pax`.
+def _verify_single_item(
+    api_path: str,
+    raw_name: str,
+    params: Sequence[Mapping[str, str | bool | None]],
+) -> list[str]:
+    """Verify a single snapshot API class or Enum entry against `zero_pax.praxis.layers`.
 
     Args:
-        snapshot_path: Path to `pax_v1.4.0.json`.
+        api_path: Canonical dotted Praxis API path (`'praxis.layers.Linear'`).
+        raw_name: Raw item name from snapshot JSON.
+        params: Sequence of normalized parameter dictionaries (`name`, `annotation`, `default`).
+
+    Returns:
+        List of compliance errors for this API item.
+    """
+    errors: list[str] = []
+    canonical_name = api_path.rsplit(".", 1)[-1] if "." in api_path else raw_name
+    name = canonical_name if canonical_name in LAYER_REGISTRY else raw_name
+    if name not in EXPORTED_NAMES or name not in LAYER_REGISTRY:
+        return [f"Missing API class: {api_path}"]
+
+    cls = LAYER_REGISTRY[name]
+    if issubclass(cls, Enum):
+        member_values: dict[str, str] = {member.name: str(member.value) for member in cls}
+        for param in params:
+            pname = str(param.get("name") or "")
+            if pname in _ENUM_CONSTRUCTOR_PARAMS:
+                continue
+            if pname not in member_values:
+                errors.append(f"{api_path}: Missing Enum member '{pname}'")
+            else:
+                snap_def = str(param.get("default") or "")
+                expected_val = snap_def.strip("'")
+                actual_val = member_values[pname]
+                if actual_val != expected_val:
+                    errors.append(
+                        f"{api_path}.{pname}: Enum value mismatch (expected {expected_val!r}, got {actual_val!r})"
+                    )
+        return errors
+
+    assert issubclass(cls, BaseModel)
+    model_fields = cls.model_fields
+    documented_attrs: set[str] = set()
+    for base_cls in inspect.getmro(cls):
+        if issubclass(base_cls, BaseModel) and base_cls is not BaseModel:
+            documented_attrs |= _extract_documented_attributes(inspect.getdoc(base_cls) or "")
+
+    for param in params:
+        pname = str(param.get("name") or "")
+        if pname in ("args", "kwargs"):
+            continue
+        if pname not in model_fields:
+            errors.append(f"{api_path}: Missing field '{pname}'")
+            continue
+        finfo = model_fields[pname]
+        snap_ann = str(param.get("annotation") or "")
+        raw_def = param.get("default")
+        field_snap_def: str | None = str(raw_def) if isinstance(raw_def, str) else None
+        actual_ann = str(finfo.annotation)
+
+        needs_none = (
+            ("None" in snap_ann or field_snap_def in ("'```(None)```'", "```(None)```"))
+            and "None" not in actual_ann
+            and "Optional" not in actual_ann
+        )
+        needs_seq = (
+            "Sequence[int]" in snap_ann
+            and "Sequence" not in actual_ann
+            and "tuple" not in actual_ann
+        )
+        if pname not in documented_attrs or needs_none or needs_seq:
+            errors.append(
+                f"{api_path}.{pname}: Field docstring or type mismatch (annotation: {actual_ann}, snapshot: {snap_ann})"
+            )
+
+        should_check, expected_def = _parse_expected_default(field_snap_def)
+        if should_check:
+            actual_def = finfo.get_default(call_default_factory=True)
+            if actual_def != expected_def or type(actual_def) is not type(expected_def):
+                errors.append(
+                    f"{api_path}.{pname}: Default mismatch (expected {expected_def!r}, got {actual_def!r})"
+                )
+    return errors
+
+
+def verify_snapshot_compliance(snapshot_path: Path) -> list[str]:
+    """Verify all classes, fields, types, defaults, and docstrings in `snapshot_path` against `zero_pax`.
+
+    Certifies full `v0.0.9` envelope and `GhostRef` hydration via `ProvenSnapshot[EnvelopeAndHydratedPhase]`
+    when `schema_version` is present in `snapshot_path`.
+
+    Args:
+        snapshot_path: Path to `pax_v1.4.0.json` (or a synthetic test snapshot fixture).
 
     Returns:
         List of compliance error strings (empty if 100% compliant).
@@ -207,76 +345,47 @@ def verify_snapshot_compliance(snapshot_path: Path) -> list[str]:
 
     raw_text = snapshot_path.read_text(encoding="utf-8")
     data = json.loads(raw_text)
-    categories = data.get("categories", {})
-    neural_items = categories.get("neural", [])
 
+    if isinstance(data, dict) and "schema_version" in data:
+        proven_res = load_proven_pax_snapshot(snapshot_path)
+        if isinstance(proven_res, Err):
+            errors.append(proven_res.error)
+            return errors
+        for ref in proven_res.value.all_refs():
+            norm_params: list[dict[str, str | bool | None]] = [
+                {
+                    "name": p.name,
+                    "annotation": p.annotation,
+                    "default": p.default,
+                }
+                for p in ref.params
+            ]
+            errors.extend(_verify_single_item(ref.api_path or ref.name, ref.name, norm_params))
+        return errors
+
+    categories = data.get("categories", {}) if isinstance(data, dict) else {}
+    neural_items = categories.get("neural", []) if isinstance(categories, dict) else []
     for item in neural_items:
-        name: str = item["name"]
-        api_path: str = item["api_path"]
-        if name not in EXPORTED_NAMES or name not in LAYER_REGISTRY:
-            errors.append(f"Missing API class: {api_path}")
-            continue
-
-        cls = LAYER_REGISTRY[name]
-        expected_params = [p for p in item.get("params", []) if p["name"] not in ("args", "kwargs")]
-
-        if issubclass(cls, Enum):
-            member_names = set(cls.__members__.keys())
-            for param in expected_params:
-                pname = param["name"]
-                if pname not in member_names:
-                    errors.append(f"{api_path}: Missing Enum member '{pname}'")
-                else:
-                    snap_def = str(param.get("default") or "")
-                    expected_val = snap_def.strip("'")
-                    actual_val = cls.__members__[pname].value
-                    if actual_val != expected_val:
-                        errors.append(
-                            f"{api_path}.{pname}: Enum value mismatch (expected {expected_val!r}, got {actual_val!r})"
-                        )
-        else:
-            assert issubclass(cls, BaseModel)
-            model_fields = cls.model_fields
-            documented_attrs: set[str] = set()
-            for base_cls in inspect.getmro(cls):
-                if base_cls.__module__.startswith("zero_pax"):
-                    documented_attrs |= _extract_documented_attributes(
-                        inspect.getdoc(base_cls) or ""
-                    )
-
-            for param in expected_params:
-                pname = param["name"]
-                if pname not in model_fields:
-                    errors.append(f"{api_path}: Missing field '{pname}'")
-                    continue
-                finfo = model_fields[pname]
-                snap_ann = param.get("annotation") or ""
-                snap_def = param.get("default")
-                actual_ann = str(finfo.annotation)
-
-                needs_none = (
-                    ("None" in snap_ann or snap_def in ("'```(None)```'", "```(None)```"))
-                    and "None" not in actual_ann
-                    and "Optional" not in actual_ann
+        if isinstance(item, Mapping):
+            raw_params = item.get("params", [])
+            item_params: list[dict[str, str | bool | None]] = [
+                {
+                    "name": str(p.get("name") or ""),
+                    "annotation": (
+                        str(p["annotation"]) if p.get("annotation") is not None else None
+                    ),
+                    "default": str(p["default"]) if p.get("default") is not None else None,
+                }
+                for p in raw_params
+                if isinstance(p, Mapping)
+            ]
+            errors.extend(
+                _verify_single_item(
+                    str(item.get("api_path") or ""),
+                    str(item.get("name") or ""),
+                    item_params,
                 )
-                needs_seq = (
-                    "Sequence[int]" in snap_ann
-                    and "Sequence" not in actual_ann
-                    and "tuple" not in actual_ann
-                )
-                if pname not in documented_attrs or needs_none or needs_seq:
-                    errors.append(
-                        f"{api_path}.{pname}: Field docstring or type mismatch (annotation: {actual_ann}, snapshot: {snap_ann})"
-                    )
-
-                should_check, expected_def = _parse_expected_default(snap_def)
-                if should_check:
-                    actual_def = finfo.get_default(call_default_factory=True)
-                    if actual_def != expected_def or type(actual_def) is not type(expected_def):
-                        errors.append(
-                            f"{api_path}.{pname}: Default mismatch (expected {expected_def!r}, got {actual_def!r})"
-                        )
-
+            )
     return errors
 
 
@@ -306,7 +415,7 @@ def main(
     snapshot_path: Path | None = None,
     cache_root: Path | None = None,
 ) -> int:
-    """Run the API and signature compliance check.
+    """Run the API and signature compliance check against `ml-ecosystem-snapshots` v0.0.9.
 
     Args:
         plan_path: Optional override path to `SEMANTIC_PLAN.md`.
@@ -333,7 +442,7 @@ def main(
         return 1
 
     print(
-        "Compliance Check Passed! 100.0% compliant with ml-ecosystem-snapshots v0.0.5 pax_v1.4.0.json (108/108 APIs, hierarchy, types, defaults, and docstrings)."
+        "Compliance Check Passed! 100.0% compliant with ml-ecosystem-snapshots v0.0.9 pax_v1.4.0.json (108/108 ProvenSnapshot APIs, hierarchy, types, defaults, and docstrings)."
     )
     return 0
 

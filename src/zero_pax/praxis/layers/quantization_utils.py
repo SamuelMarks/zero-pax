@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 
 from zero_pax import _tensor_ops as _ops
-from zero_pax.praxis.base import BasePraxisLayer, LayerTpl, instantiate_layer
+from zero_pax.praxis.base import BasePraxisLayer, LayerTpl
 from zero_pax.praxis.layers.activations import Identity, LeakyReLU, ReLU, Sigmoid, Tanh
 from zero_pax.praxis.layers.normalizations import LayerNorm
 from zero_pax.types import (
@@ -284,8 +284,10 @@ class RandomVectorQuantizer(BasePraxisLayer):
                 self.stacking_tpl,
                 StackingOverTime(stride=max(1, self.stack_ratio)),
             )
-            stacked_res = stacker(z)
-            z = stacked_res[0] if isinstance(stacked_res, tuple) else stacked_res
+            if isinstance(stacker, StackingOverTime):
+                z, _, _, _ = stacker._stack_tensors(z)
+            else:
+                z = stacker(z)
 
         in_d = (
             self.latent_dim
@@ -515,7 +517,7 @@ class VQNgrammer(Ngrammer):
     use_cached_input_ids_to_cluster_ids: bool = False
     enable_cache_updates: bool = True
     full_update_cache_frequency: int = 0
-    full_update_cache_steps: int = 0
+    full_update_cache_steps: tuple[int, ...] | int = ()
     dim_per_head: int = 0
     vq_layer_tpl: LayerTpl = None
     ngram_layer_tpl: LayerTpl = None
@@ -574,7 +576,11 @@ class VQNgrammer(Ngrammer):
             and (
                 self.enable_cache_updates
                 or self.full_update_cache_frequency > 0
-                or self.full_update_cache_steps > 0
+                or (
+                    self.full_update_cache_steps > 0
+                    if isinstance(self.full_update_cache_steps, int)
+                    else len(self.full_update_cache_steps) > 0
+                )
             )
         ):
             self.register_parameter("input_ids_to_cluster_ids", _ops.asarray(resolved_ids))
@@ -995,32 +1001,19 @@ class StackingOverTime(BasePraxisLayer):
     pad_with_right_frame: bool = False
     padding_reduce_option: str = "reduce_min"
 
-    def __call__(
-        self,
-        inputs: TensorOrScalar,
-        paddings: TensorOrScalar | None = None,
-        *args: TensorOrScalar,
-        **kwargs: TensorOrScalar,
-    ) -> Tensor | PoolingOutput:
-        """Stack `left_context + 1 + right_context` consecutive frames with step `stride`.
+    def _stack_tensors(self, x: Tensor) -> tuple[Tensor, int, int, int]:
+        """Stack consecutive frames of `x` without computing padding masks.
 
         Args:
-            inputs: 3D input tensor of shape `[B, T, D]`.
-            paddings: Optional 2D padding mask of shape `[B, T]`.
-            *args: Additional positional arguments.
-            **kwargs: Additional keyword arguments.
+            x: 3D input `Tensor` of shape `[B, T, D]`.
 
         Returns:
-            Stacked `Tensor` of shape `[B, T_out, D * window]`, or `(stacked, out_paddings)` if `paddings` is provided.
+            Tuple `(stacked, out_t, window_size, st)`.
         """
-        x = self._to_tensor(inputs)
         window_size = self.left_context + 1 + self.right_context
         st = max(1, self.stride)
-
         if window_size == 1 and st == 1:
-            if paddings is not None:
-                return x, _ops.asarray(paddings)
-            return x
+            return x, x.shape[1], window_size, st
 
         b_sz, t_len, d_dim = x.shape
         pad_left = self.left_context
@@ -1041,6 +1034,35 @@ class StackingOverTime(BasePraxisLayer):
         out_t = (t_len + st - 1) // st
         patches = _ops.extract_patches_1d(x_pad, out_t, window_size, st)
         stacked = _ops.reshape(patches, (b_sz, out_t, window_size * d_dim))
+        return stacked, out_t, window_size, st
+
+    def __call__(
+        self,
+        inputs: TensorOrScalar,
+        paddings: TensorOrScalar | None = None,
+        *args: TensorOrScalar,
+        **kwargs: TensorOrScalar,
+    ) -> Tensor | PoolingOutput:
+        """Stack `left_context + 1 + right_context` consecutive frames with step `stride`.
+
+        Args:
+            inputs: 3D input tensor of shape `[B, T, D]`.
+            paddings: Optional 2D padding mask of shape `[B, T]`.
+            *args: Additional positional arguments.
+            **kwargs: Additional keyword arguments.
+
+        Returns:
+            Stacked `Tensor` of shape `[B, T_out, D * window]`, or `(stacked, out_paddings)` if `paddings` is provided.
+        """
+        x = self._to_tensor(inputs)
+        stacked, out_t, window_size, st = self._stack_tensors(x)
+        if window_size == 1 and st == 1:
+            if paddings is not None:
+                return stacked, _ops.asarray(paddings)
+            return stacked
+
+        pad_left = self.left_context
+        pad_right = self.right_context
 
         if paddings is not None:
             pad_t = _ops.asarray(paddings)
@@ -1263,7 +1285,7 @@ class Sequential(BasePraxisLayer):
         if not self.layers:
             return out
         for idx, sub in enumerate(self.layers):
-            layer_fn = instantiate_layer(sub, Identity(), parent=self, name=f"layer_{idx}")
+            layer_fn = self.get_sublayer(f"layer_{idx}", sub, Identity())
             out = layer_fn(out)
         return out
 

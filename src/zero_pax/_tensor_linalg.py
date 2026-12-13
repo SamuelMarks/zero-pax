@@ -4,6 +4,11 @@ from __future__ import annotations
 
 import itertools
 
+from zero_pax._errors import (
+    EinsumEquationDomainFault,
+    ShapeBroadcastDomainFault,
+    raise_pax_domain_error,
+)
 from zero_pax._tensor_core import (
     Tensor,
     TensorOrScalar,
@@ -42,22 +47,33 @@ def matmul(a: TensorOrScalar, b: TensorOrScalar) -> Tensor:
 
     Returns:
         Matrix product `Tensor`.
-
-    Raises:
-        ValueError: If inner contraction dimensions do not match.
     """
     ta = asarray(a)
     tb = asarray(b)
     if ta.ndim == 1 and tb.ndim == 1:
         if ta.shape[0] != tb.shape[0]:
-            raise ValueError(f"Inner dimensions do not match for 1D dot: {ta.shape} vs {tb.shape}")
-        val = _float_sum(va * vb for va, vb in zip(ta.flat_data, tb.flat_data))
+            raise_pax_domain_error(
+                ShapeBroadcastDomainFault(
+                    lhs_shape=ta.shape,
+                    rhs_shape=tb.shape,
+                    operation="matmul",
+                    detail=f"Inner dimensions do not match for 1D dot: {ta.shape} vs {tb.shape}",
+                )
+            )
+        val = _float_sum(va * vb for va, vb in zip(ta.flat_data, tb.flat_data, strict=True))
         out_1d = Tensor((val,), (), dtype=ta.dtype)
         return _record_ir_op("MatMul", (ta, tb), out_1d)
     if tb.ndim == 1:
         k_dim = ta.shape[-1]
         if tb.shape[0] != k_dim:
-            raise ValueError(f"Shape mismatch in matmul: {ta.shape} @ {tb.shape}")
+            raise_pax_domain_error(
+                ShapeBroadcastDomainFault(
+                    lhs_shape=ta.shape,
+                    rhs_shape=tb.shape,
+                    operation="matmul",
+                    detail=f"Shape mismatch in matmul: {ta.shape} @ {tb.shape}",
+                )
+            )
         leading_shape = ta.shape[:-1]
         num_rows = _shape_size(leading_shape)
         a_flat = ta.flat_data
@@ -71,7 +87,14 @@ def matmul(a: TensorOrScalar, b: TensorOrScalar) -> Tensor:
     if ta.ndim == 1:
         k_dim = ta.shape[0]
         if tb.shape[-2] != k_dim:
-            raise ValueError(f"Shape mismatch in matmul: {ta.shape} @ {tb.shape}")
+            raise_pax_domain_error(
+                ShapeBroadcastDomainFault(
+                    lhs_shape=ta.shape,
+                    rhs_shape=tb.shape,
+                    operation="matmul",
+                    detail=f"Shape mismatch in matmul: {ta.shape} @ {tb.shape}",
+                )
+            )
         batch_b = tb.shape[:-2]
         n_dim = tb.shape[-1]
         num_batches = _shape_size(batch_b)
@@ -91,7 +114,14 @@ def matmul(a: TensorOrScalar, b: TensorOrScalar) -> Tensor:
     batch_b = tb.shape[:-2]
     k_dim_b, n_dim = tb.shape[-2], tb.shape[-1]
     if k_dim != k_dim_b:
-        raise ValueError(f"Contraction dimension mismatch in matmul: {ta.shape} vs {tb.shape}")
+        raise_pax_domain_error(
+            ShapeBroadcastDomainFault(
+                lhs_shape=ta.shape,
+                rhs_shape=tb.shape,
+                operation="matmul",
+                detail=f"Contraction dimension mismatch in matmul: {ta.shape} vs {tb.shape}",
+            )
+        )
 
     batch_shape = _broadcast_shapes(batch_a, batch_b)
     ta_bcast = _broadcast_to_internal(ta, batch_shape + (m_dim, k_dim))
@@ -178,11 +208,9 @@ def einsum(equation: str, *operands: TensorOrScalar) -> Tensor:
 
     Returns:
         Contracted output `Tensor`.
-
-    Raises:
-        ValueError: If the number of operands or axis dimensions does not match `equation`.
     """
     tensors = [asarray(op) for op in operands]
+    op_shapes = tuple(t.shape for t in tensors)
     if "->" in equation:
         lhs, rhs = equation.split("->", 1)
     else:
@@ -191,19 +219,26 @@ def einsum(equation: str, *operands: TensorOrScalar) -> Tensor:
 
     raw_in_specs = [s.strip() for s in lhs.split(",")]
     if len(raw_in_specs) != len(tensors):
-        raise ValueError(
-            f"Number of einsum subscripts ({len(raw_in_specs)}) does not match operands ({len(tensors)})"
+        raise_pax_domain_error(
+            EinsumEquationDomainFault(
+                equation=equation,
+                operand_shapes=op_shapes,
+                detail=(
+                    f"Number of einsum subscripts ({len(raw_in_specs)}) does not match operands ({len(tensors)})"
+                ),
+            )
         )
 
     max_ell_rank = 0
-    for spec, t in zip(raw_in_specs, tensors):
+    for spec, t in zip(raw_in_specs, tensors, strict=True):
         clean = spec.replace(" ", "")
         if "..." in clean:
             max_ell_rank = _int_max(max_ell_rank, t.ndim - (len(clean) - 3))
 
     ell_labels = _allocate_ellipsis_labels(equation, max_ell_rank)
     in_specs = [
-        _expand_ellipsis(spec, t.ndim, ell_labels) for spec, t in zip(raw_in_specs, tensors)
+        _expand_ellipsis(spec, t.ndim, ell_labels)
+        for spec, t in zip(raw_in_specs, tensors, strict=True)
     ]
 
     if rhs is not None:
@@ -216,16 +251,28 @@ def einsum(equation: str, *operands: TensorOrScalar) -> Tensor:
         out_spec = "".join(sorted(ch for ch, cnt in counts.items() if cnt == 1))
 
     dim_sizes: dict[str, int] = {}
-    for sp, t in zip(in_specs, tensors):
+    for sp, t in zip(in_specs, tensors, strict=True):
         if len(sp) != t.ndim:
-            raise ValueError(f"Einsum subscript {sp!r} does not match operand shape {t.shape}")
-        for ch, d in zip(sp, t.shape):
+            raise_pax_domain_error(
+                EinsumEquationDomainFault(
+                    equation=equation,
+                    operand_shapes=op_shapes,
+                    detail=f"Einsum subscript {sp!r} does not match operand shape {t.shape}",
+                )
+            )
+        for ch, d in zip(sp, t.shape, strict=True):
             if ch in dim_sizes and dim_sizes[ch] != d:
                 if dim_sizes[ch] == 1:
                     dim_sizes[ch] = d
                 elif d != 1:
-                    raise ValueError(
-                        f"Dimension size mismatch for axis {ch!r}: {dim_sizes[ch]} vs {d}"
+                    raise_pax_domain_error(
+                        EinsumEquationDomainFault(
+                            equation=equation,
+                            operand_shapes=op_shapes,
+                            detail=(
+                                f"Dimension size mismatch for axis {ch!r}: {dim_sizes[ch]} vs {d}"
+                            ),
+                        )
                     )
             else:
                 dim_sizes[ch] = d
@@ -251,7 +298,7 @@ def einsum(equation: str, *operands: TensorOrScalar) -> Tensor:
 
     label_to_pos: dict[str, int] = {ch: idx for idx, ch in enumerate(all_labels + sum_labels)}
     op_pos_strides: list[tuple[tuple[int, int], ...]] = []
-    for sp, st in zip(in_specs, op_strides):
+    for sp, st in zip(in_specs, op_strides, strict=True):
         accum_by_pos: dict[int, int] = {}
         for ax, ch in enumerate(sp):
             if st[ax] != 0:

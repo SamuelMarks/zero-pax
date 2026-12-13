@@ -508,3 +508,7 @@ __all__ = [
 ]
 
 EXPORTED_NAMES: frozenset[str] = frozenset(name.strip() for name in __all__)
+
+for _layer_cls in LAYER_REGISTRY.values():
+    if issubclass(_layer_cls, BaseModel):
+        _layer_cls.model_rebuild(_types_namespace={"LayerTpl": LayerTpl})

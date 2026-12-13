@@ -172,7 +172,7 @@ class VanillaNet(BasePraxisLayer):
             out = stem_conv(out)
 
         for s_idx, (stride, ch, n_blk, k_sz) in enumerate(
-            zip(self.strides, self.channels, self.blocks, self.kernels)
+            zip(self.strides, self.channels, self.blocks, self.kernels, strict=False)
         ):
             for b_idx in range(max(1, n_blk)):
                 blk_stride = stride if b_idx == 0 else 1
@@ -409,7 +409,7 @@ class ResNet(BasePraxisLayer):
             out = res_pool[0] if isinstance(res_pool, tuple) else res_pool
 
         for s_idx, (stride, ch, n_blk, k_sz) in enumerate(
-            zip(self.strides, self.channels, self.blocks, self.kernels)
+            zip(self.strides, self.channels, self.blocks, self.kernels, strict=False)
         ):
             for b_idx in range(max(1, n_blk)):
                 blk_stride = stride if b_idx == 0 else 1
