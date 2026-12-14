@@ -33,9 +33,11 @@ from zero_pax.types import (
 
 
 def test_top_level_api_and_parameter() -> None:
-    """Verify `zero_pax.__call__`, `init_weights`, `BaseParameter`, and `Layer`."""
+    """Verify `zero_pax.__version__`, `zero_pax.__call__`, `init_weights`, `BaseParameter`, and `Layer`."""
     from zero_pax import __call__ as pax_call
 
+    assert zero_pax.__version__ == "1.4.0"
+    assert "__version__" in zero_pax.EXPORTED_NAMES
     assert pax_call() is None
     t_direct = pax_call([1.0, 2.0])
     assert t_direct is not None and t_direct.shape == (2,)
@@ -709,3 +711,27 @@ def test_lint_typing_entrypoint() -> None:
     import scripts.lint_typing as lt
 
     assert lt.main(["scripts/lint_typing.py"]) == 0
+
+
+def test_packaging_dynamic_version_and_singular_ci_release_workflow() -> None:
+    """Verify dynamic Hatch version, externalized requirements, and singular `ci.yml` tag release config."""
+    pyproject_text = Path("pyproject.toml").read_text(encoding="utf-8")
+    assert 'dynamic = ["version", "dependencies", "optional-dependencies"]' in pyproject_text
+    assert "\nversion =" not in pyproject_text
+    assert 'path = "src/zero_pax/__init__.py"' in pyproject_text
+    assert 'files = ["requirements.txt"]' in pyproject_text
+    assert 'dev = ["requirements-dev.txt"]' in pyproject_text
+    assert 'test = ["requirements-test.txt"]' in pyproject_text
+    assert Path("requirements.txt").is_file()
+    assert Path("requirements-dev.txt").is_file()
+    assert Path("requirements-test.txt").is_file()
+
+    workflows = sorted(Path(".github/workflows").glob("*.yml")) + sorted(
+        Path(".github/workflows").glob("*.yaml")
+    )
+    assert [wf.name for wf in workflows] == ["ci.yml"]
+    ci_text = workflows[0].read_text(encoding="utf-8")
+    assert "- 'v*'" in ci_text
+    assert "startsWith(github.ref, 'refs/tags/v')" in ci_text
+    assert "softprops/action-gh-release@v3" in ci_text
+    assert "dist/*-py3-none-any.whl" in ci_text

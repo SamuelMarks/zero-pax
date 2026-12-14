@@ -37,6 +37,7 @@ ALLOWED_TEST_ONLY_PACKAGES: frozenset[str] = frozenset(
         "build",
         "hatchling",
         "hatch_requirements_txt",
+        "pre_commit",
     }
 )
 
@@ -272,6 +273,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if not raw_filenames:
         all_errors.extend(check_requirements_file(Path("requirements.txt"), is_test=False))
+        all_errors.extend(check_requirements_file(Path("requirements-dev.txt"), is_test=True))
         all_errors.extend(check_requirements_file(Path("requirements-test.txt"), is_test=True))
         all_errors.extend(check_manifest_used_dependencies(Path("requirements.txt"), Path("src")))
 

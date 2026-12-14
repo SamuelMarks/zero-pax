@@ -10,7 +10,7 @@
 [![Doc Coverage](https://img.shields.io/badge/doc_coverage-100%25-brightgreen.svg)](https://github.com/SamuelMarks/zero-pax/wiki)
 [![API Compliance](https://img.shields.io/badge/api_compliance-100%25-brightgreen.svg)](#)
 
-**Version:** 0.1.0
+**Version:** 1.4.0
 
 ## Why this project exists
 

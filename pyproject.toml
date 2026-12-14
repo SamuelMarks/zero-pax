@@ -4,16 +4,22 @@ build-backend = "hatchling.build"
 
 [project]
 name = "zero-pax"
-version = "0.2.0"
 description = "Pure Python Pax & Praxis implementation backed by ml-switcheroo-ir, ml-switcheroo-compiler, and the zero-* ecosystem."
+readme = "README.md"
+license = { text = "Apache-2.0 OR MIT" }
 authors = [{ name = "Samuel Marks" }]
 requires-python = ">=3.10"
-dynamic = ["dependencies", "optional-dependencies"]
+dynamic = ["version", "dependencies", "optional-dependencies"]
+
+[tool.hatch.version]
+path = "src/zero_pax/__init__.py"
+pattern = '''^__version__(?:\s*:\s*str)?\s*=\s*["'](?P<version>[^"']+)["']'''
 
 [tool.hatch.metadata.hooks.requirements_txt]
 files = ["requirements.txt"]
 
 [tool.hatch.metadata.hooks.requirements_txt.optional-dependencies]
+dev = ["requirements-dev.txt"]
 test = ["requirements-test.txt"]
 
 [tool.hatch.build.targets.wheel]

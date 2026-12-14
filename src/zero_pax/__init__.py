@@ -118,6 +118,8 @@ from zero_pax.praxis.layers import (
 )
 from zero_pax.types import BaseParameter, Tensor, TensorOrScalar
 
+__version__: str = "1.4.0"
+
 
 def __call__(
     inputs: TensorOrScalar | None = None,
@@ -334,6 +336,7 @@ __all__ = [
     "VitEntryLayers",
     "VitExitLayers",
     "__call__",
+    "__version__",
     "init_weights",
     "layers",
     "paxml",

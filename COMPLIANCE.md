@@ -9,5 +9,5 @@ All mathematical, autodiff, data-pipeline, optimizer, and checkpointing computat
 - **Haskell-Inspired Strong Typing**: Maintained (`mypy --strict`, zero `Any`, zero `object`, zero `cast`, zero `TYPE_CHECKING`, zero `getattr`/`setattr`/`hasattr`/`delattr`/dunder reflection hacks, zero `# type: ignore`, zero `# pragma: no cover`, and a single closed `ZeroPaxDomainError` sum type + `ZeroPaxError` exception hierarchy).
 - **Strict Dependency Policy ("Only Depend If You Use Them")**:
   - Runtime dependencies (`requirements.txt`): `pydantic`, `ml-switcheroo-ir` (`v0.0.9`), `ml-switcheroo-compiler` (`v0.0.4`), `zero-jax`, `zero-chex`, `zero-optax`, `zero-orbax`, and `zero-grain` (100% bidirectionally verified by `scripts/check_dependencies.py`).
-  - Test/CI dependencies (`requirements-test.txt`): `ml-ecosystem-snapshots` (`v0.0.9`), `cdd-python`, `pytest`, `pytest-cov`, `mypy`, `ruff`, `interrogate`, `build`.
+  - Test/Dev/CI dependencies (`requirements-test.txt`, `requirements-dev.txt`): `ml-ecosystem-snapshots` (`v0.0.9`), `cdd-python`, `pytest`, `pytest-cov`, `mypy`, `ruff`, `pre-commit`, `interrogate`, `build`, `hatchling`, `hatch-requirements-txt`.
   - Omitted unused wheels: `ml-switcheroo` (`v0.0.6`) is intentionally omitted because `zero-pax` does not invoke its CST transpiler.
