@@ -18,49 +18,9 @@ jobs:
     strategy:
       matrix:
         python-version: ['3.10', '3.11', '3.12']
-    defaults:
-      run:
-        working-directory: zero-pax
     steps:
-    - uses: actions/checkout@v7
-      with:
-        path: zero-pax
-
-    - name: Checkout zero-jax
+    - name: Checkout Code
       uses: actions/checkout@v7
-      with:
-        repository: SamuelMarks/zero-jax
-        path: zero-jax
-
-    - name: Checkout zero-chex
-      uses: actions/checkout@v7
-      with:
-        repository: SamuelMarks/zero-chex
-        path: zero-chex
-
-    - name: Checkout zero-flax
-      uses: actions/checkout@v7
-      with:
-        repository: SamuelMarks/zero-flax
-        path: zero-flax
-
-    - name: Checkout zero-optax
-      uses: actions/checkout@v7
-      with:
-        repository: SamuelMarks/zero-optax
-        path: zero-optax
-
-    - name: Checkout zero-orbax
-      uses: actions/checkout@v7
-      with:
-        repository: SamuelMarks/zero-orbax
-        path: zero-orbax
-
-    - name: Checkout zero-grain
-      uses: actions/checkout@v7
-      with:
-        repository: SamuelMarks/zero-grain
-        path: zero-grain
 
     - name: Set up Python ${{ matrix.python-version }}
       uses: actions/setup-python@v7
@@ -76,12 +36,9 @@ jobs:
           "griffecli @ git+https://github.com/SamuelMarks/griffe.git@rest#subdirectory=packages/griffecli" \
           "griffe @ git+https://github.com/SamuelMarks/griffe.git@rest"
         grep '^ml-ecosystem-snapshots' requirements-dev.txt | pip install --no-deps -r /dev/stdin
-        pip install --no-deps -e ../zero-jax
-        pip install --no-deps -e ../zero-chex
-        pip install --no-deps -e ../zero-flax
-        pip install --no-deps -e ../zero-optax
-        pip install --no-deps -e ../zero-orbax
-        pip install --no-deps -e ../zero-grain
+        pip install --no-deps \
+          "zero-flax @ https://github.com/SamuelMarks/zero-flax/releases/download/v0.12.12/zero_flax-0.12.12-py3-none-any.whl"
+        pip install --no-deps -r requirements.txt
         pip install --no-deps -e .
 
     - name: Check Code Formatting (Ruff)

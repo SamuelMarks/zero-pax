@@ -726,11 +726,33 @@ def test_packaging_dynamic_version_and_singular_ci_release_workflow() -> None:
     assert Path("requirements-dev.txt").is_file()
     assert Path("requirements-test.txt").is_file()
 
+    req_text = Path("requirements.txt").read_text(encoding="utf-8")
+    expected_zero_wheels = (
+        "zero-jax @ https://github.com/SamuelMarks/zero-jax/releases/download/v0.12.1/zero_jax-0.12.1-py3-none-any.whl",
+        "zero-chex @ https://github.com/SamuelMarks/zero-chex/releases/download/v0.1.92/zero_chex-0.1.92-py3-none-any.whl",
+        "zero-optax @ https://github.com/SamuelMarks/zero-optax/releases/download/v0.2.9/zero_optax-0.2.9-py3-none-any.whl",
+        "zero-orbax @ https://github.com/SamuelMarks/zero-orbax/releases/download/v0.12.12/zero_orbax-0.12.12-py3-none-any.whl",
+        "zero-grain @ https://github.com/SamuelMarks/zero-grain/releases/download/v0.2.16.dev20260112/zero_grain-0.2.16.dev20260112-py3-none-any.whl",
+    )
+    for wheel_spec in expected_zero_wheels:
+        assert wheel_spec in req_text
+    assert "git+https://github.com/SamuelMarks/zero-" not in req_text
+    for unused_dep in (
+        "zero-flax",
+        "zero-keras",
+        "zero-mlx",
+        "zero-pax",
+        "zero-pytorch",
+        "zero-tensorflow",
+    ):
+        assert unused_dep not in req_text
+
     workflows = sorted(Path(".github/workflows").glob("*.yml")) + sorted(
         Path(".github/workflows").glob("*.yaml")
     )
     assert [wf.name for wf in workflows] == ["ci.yml"]
     ci_text = workflows[0].read_text(encoding="utf-8")
+    assert "repository: SamuelMarks/zero-" not in ci_text
     assert "- 'v*'" in ci_text
     assert "startsWith(github.ref, 'refs/tags/v')" in ci_text
     assert "softprops/action-gh-release@v3" in ci_text
