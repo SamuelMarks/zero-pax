@@ -14,7 +14,7 @@ _is_ready_venv() {
 import sys
 if sys.version_info < (3, 10):
     raise SystemExit(1)
-import build, hatch_requirements_txt, hatchling, interrogate, ml_ecosystem_snapshots, ml_switcheroo_compiler, ml_switcheroo_ir, mypy, pydantic, pytest, zero_chex, zero_flax, zero_grain, zero_jax, zero_optax, zero_orbax
+import build, hatch_requirements_txt, hatchling, interrogate, ml_ecosystem_snapshots, ml_switcheroo_compiler, ml_switcheroo_ir, mypy, pydantic, pytest, zero_chex, zero_grain, zero_jax, zero_optax, zero_orbax
 ' >/dev/null 2>&1 || return 1
   [ -x "$venv_dir/bin/ruff" ] || command -v ruff >/dev/null 2>&1 || return 1
   touch "$venv_dir/.ready_v140" 2>/dev/null || true
@@ -55,7 +55,6 @@ _bootstrap_venv() {
       "ml-ecosystem-snapshots @ https://github.com/SamuelMarks/ml-ecosystem-snapshots/releases/download/v0.0.9/ml_ecosystem_snapshots-0.0.9-py3-none-any.whl" \
       "zero-jax @ https://github.com/SamuelMarks/zero-jax/releases/download/v0.12.1/zero_jax-0.12.1-py3-none-any.whl" \
       "zero-chex @ https://github.com/SamuelMarks/zero-chex/releases/download/v0.1.92/zero_chex-0.1.92-py3-none-any.whl" \
-      "zero-flax @ https://github.com/SamuelMarks/zero-flax/releases/download/v0.12.12/zero_flax-0.12.12-py3-none-any.whl" \
       "zero-optax @ https://github.com/SamuelMarks/zero-optax/releases/download/v0.2.9/zero_optax-0.2.9-py3-none-any.whl" \
       "zero-orbax @ https://github.com/SamuelMarks/zero-orbax/releases/download/v0.12.12/zero_orbax-0.12.12-py3-none-any.whl" \
       "zero-grain @ https://github.com/SamuelMarks/zero-grain/releases/download/v0.2.16.dev20260112/zero_grain-0.2.16.dev20260112-py3-none-any.whl"
@@ -73,7 +72,6 @@ _bootstrap_venv() {
       "ml-ecosystem-snapshots @ https://github.com/SamuelMarks/ml-ecosystem-snapshots/releases/download/v0.0.9/ml_ecosystem_snapshots-0.0.9-py3-none-any.whl" \
       "zero-jax @ https://github.com/SamuelMarks/zero-jax/releases/download/v0.12.1/zero_jax-0.12.1-py3-none-any.whl" \
       "zero-chex @ https://github.com/SamuelMarks/zero-chex/releases/download/v0.1.92/zero_chex-0.1.92-py3-none-any.whl" \
-      "zero-flax @ https://github.com/SamuelMarks/zero-flax/releases/download/v0.12.12/zero_flax-0.12.12-py3-none-any.whl" \
       "zero-optax @ https://github.com/SamuelMarks/zero-optax/releases/download/v0.2.9/zero_optax-0.2.9-py3-none-any.whl" \
       "zero-orbax @ https://github.com/SamuelMarks/zero-orbax/releases/download/v0.12.12/zero_orbax-0.12.12-py3-none-any.whl" \
       "zero-grain @ https://github.com/SamuelMarks/zero-grain/releases/download/v0.2.16.dev20260112/zero_grain-0.2.16.dev20260112-py3-none-any.whl"
@@ -103,7 +101,7 @@ if [ "${1:-}" = "--exec" ]; then
 fi
 
 echo "Setting up local editable environment..."
-pip uninstall -y ml-switcheroo >/dev/null 2>&1 || true
+pip uninstall -y zero-flax ml-switcheroo >/dev/null 2>&1 || true
 pip install build hatchling hatch-requirements-txt editables pydantic
 pip install https://github.com/SamuelMarks/ml-switcheroo-ir/releases/download/v0.0.9/ml_switcheroo_ir-0.0.9-py3-none-any.whl
 pip install https://github.com/SamuelMarks/ml-switcheroo-compiler/releases/download/v0.0.4/ml_switcheroo_compiler-0.0.4-py3-none-any.whl
@@ -112,7 +110,6 @@ pip install --no-deps https://github.com/SamuelMarks/ml-ecosystem-snapshots/rele
 pip install --no-deps \
   "zero-jax @ https://github.com/SamuelMarks/zero-jax/releases/download/v0.12.1/zero_jax-0.12.1-py3-none-any.whl" \
   "zero-chex @ https://github.com/SamuelMarks/zero-chex/releases/download/v0.1.92/zero_chex-0.1.92-py3-none-any.whl" \
-  "zero-flax @ https://github.com/SamuelMarks/zero-flax/releases/download/v0.12.12/zero_flax-0.12.12-py3-none-any.whl" \
   "zero-optax @ https://github.com/SamuelMarks/zero-optax/releases/download/v0.2.9/zero_optax-0.2.9-py3-none-any.whl" \
   "zero-orbax @ https://github.com/SamuelMarks/zero-orbax/releases/download/v0.12.12/zero_orbax-0.12.12-py3-none-any.whl" \
   "zero-grain @ https://github.com/SamuelMarks/zero-grain/releases/download/v0.2.16.dev20260112/zero_grain-0.2.16.dev20260112-py3-none-any.whl"
