@@ -132,10 +132,18 @@ module = [
     "ml_switcheroo_ir.*",
     "ml_switcheroo_compiler.contracts",
     "ml_switcheroo_compiler.contracts.*",
+    "ml_switcheroo_compiler.core.config",
     "ml_switcheroo_compiler.core.device",
     "ml_switcheroo_compiler.core.dtype",
     "ml_switcheroo_compiler.core.errors",
     "ml_switcheroo_compiler.core.shape",
+    "ml_switcheroo_compiler.core.tensor",
+    "ml_switcheroo_compiler.interpreter",
+    "ml_switcheroo_compiler.interpreter.*",
+    "ml_switcheroo_compiler.tracing",
+    "ml_switcheroo_compiler.tracing.*",
+    "ml_switcheroo_compiler.transforms",
+    "ml_switcheroo_compiler.transforms.*",
     "ml_switcheroo_compiler.tree_util",
 ]
 follow_imports = "silent"

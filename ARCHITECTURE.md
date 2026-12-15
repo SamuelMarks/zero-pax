@@ -8,7 +8,7 @@
 
 The Abstract ML Compiler ecosystem is designed to solve the $N \times M$ translation problem in Machine Learning. Instead of writing bespoke translators for every framework (JAX, PyTorch, Keras) to every target (WASM, WebGPU, TensorRT), we trace $N$ frontends into a strictly defined Intermediate Representation (IR), which is then consumed by $M$ backends.
 
-This achieves a source-to-source and source-to-browser compilation pipeline utilizing **strictly zero external C/C++ execution dependencies** (relying solely on the Python Standard Library, `pydantic`, `ml-switcheroo-ir` `v0.0.9`, `ml-switcheroo-compiler` `v0.0.4`, and the pure-Python `zero-{jax,chex,optax,orbax,grain}` ecosystem).
+This achieves a source-to-source and source-to-browser compilation pipeline utilizing **strictly zero external C/C++ execution dependencies** (relying solely on the Python Standard Library, `pydantic`, `ml-switcheroo-ir` `v0.0.10`, `ml-switcheroo-compiler` `v0.0.5`, and the pure-Python `zero-{jax,chex,optax,orbax,grain}` ecosystem).
 
 ## Ecosystem Repository Taxonomy
 

@@ -107,7 +107,7 @@ class LstmCellSimple(BasePraxisLayer):
         """
         x = self._to_tensor(inputs)
         if self.inputs_arity > 1:
-            self.register_parameter("inputs_arity", float(self.inputs_arity))
+            self.update_buffer("inputs_arity", float(self.inputs_arity))
         b_sz = x.shape[0]
         h_dim = (
             self.num_output_nodes
@@ -335,7 +335,7 @@ class FRnn(BasePraxisLayer):
         """
         raw_x = self._to_tensor(inputs)
         if self.unroll > 1:
-            self.register_parameter("unroll_factor", float(self.unroll))
+            self.update_buffer("unroll_factor", float(self.unroll))
         x, orig_ndim = _ensure_3d_sequence(raw_x)
         b_sz, t_len, d_in = x.shape
         h_dim = self.hidden_size if self.hidden_size > 0 else d_in
@@ -607,7 +607,7 @@ class SSM(BasePraxisLayer):
         """
         raw_u = self._to_tensor(inputs)
         if self.decode_num_samples > 0:
-            self.register_parameter("decode_num_samples", float(self.decode_num_samples))
+            self.update_buffer("decode_num_samples", float(self.decode_num_samples))
         u, orig_ndim = _ensure_3d_sequence(raw_u)
         b_sz, t_len, d_in = u.shape
         d_out = (
@@ -783,7 +783,7 @@ class SSMGated(SSM):
             )
         )
         if self.packed_input or self.allow_skip_cross_attention or self.relu_dropout_prob > 0.0:
-            self.register_parameter("ssm_gated_meta", float(d_out))
+            self.update_buffer("ssm_gated_meta", float(d_out))
 
         if self.ngrammer_tpl is not None:
             ng_layer = self.get_sublayer("ngrammer", self.ngrammer_tpl, Identity())

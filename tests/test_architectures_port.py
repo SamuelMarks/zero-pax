@@ -309,7 +309,7 @@ def test_vit_and_classification_models() -> None:
         strides=(1,), channels=(1,), blocks=(1,), kernels=(3,), return_block_features=True
     )
     assert rnet_feats(np.ones((1, 4, 4, 4), dtype=np.float32)).shape == (1, 2, 2, 4)
-    assert "block_feature_0" in rnet_feats.params
+    assert "block_feature_0" in rnet_feats.non_trainable_buffers
 
     conf_drop = Conformer(
         input_dims=4,
@@ -317,7 +317,7 @@ def test_vit_and_classification_models() -> None:
         remat=True,
     )
     assert conf_drop(x_tr).shape == (2, 3, 4)
-    assert "remat_enabled" in conf_drop.params
+    assert "remat_enabled" in conf_drop.non_trainable_buffers
 
     vit_entry_drop = VitEntryLayers(
         pos_emb_shapes=(1, 3),
@@ -330,7 +330,7 @@ def test_vit_and_classification_models() -> None:
 
     vit_dp = VisionTransformer(full_data_parallel_on_entry_exit=True)
     assert vit_dp(tokens).shape == (2, 4, 8)
-    assert "full_data_parallel" in vit_dp.params
+    assert "full_data_parallel" in vit_dp.non_trainable_buffers
 
     cm_dict = ClassificationModel(input_field="image", label_field="label_probs")
     loss_dict = cm_dict(

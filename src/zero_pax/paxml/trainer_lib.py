@@ -12,6 +12,7 @@ from zero_jax import random as jax_random
 from zero_jax._types import PyTree as JaxPyTree
 from zero_jax.numpy import ndarray as JaxArray
 
+from zero_pax import _tensor_ops as _ops
 from zero_pax._algebra.identifiers import validate_positive_dim
 from zero_pax._errors import PipelineInputDomainFault, raise_pax_boundary, raise_pax_domain_error
 from zero_pax.paxml.checkpoints import PaxCheckpointManager
@@ -55,7 +56,13 @@ def _extract_inputs_and_targets(batch: Mapping[str, JaxArray]) -> tuple[JaxArray
         )
     inputs = batch["inputs"]
     targets = batch["targets"]
-    zero_chex.assert_tree_all_finite({"inputs": inputs, "targets": targets})
+    is_traced = (
+        (not _ops.get_eager_mode())
+        or _ops.is_traced_tensor(Tensor.from_jax(inputs))
+        or _ops.is_traced_tensor(Tensor.from_jax(targets))
+    )
+    if not is_traced:
+        zero_chex.assert_tree_all_finite({"inputs": inputs, "targets": targets})
     zero_chex.assert_equal_shape_prefix([inputs, targets], 1)
     return inputs, targets
 
@@ -110,7 +117,8 @@ def train_step(
     )
 
     acc: float | None = None
-    if loss_type == "cross_entropy":
+    is_traced_step = (not _ops.get_eager_mode()) or _ops.is_traced_tensor(Tensor.from_jax(inputs))
+    if loss_type == "cross_entropy" and not is_traced_step:
         preds_eval = forward_fn(next_vars, inputs)
         acc = compute_classification_accuracy(preds_eval, targets)
 

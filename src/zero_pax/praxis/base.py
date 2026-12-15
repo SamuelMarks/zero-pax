@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import inspect
-from collections.abc import Sequence
+from collections.abc import Iterator, Sequence
+from contextvars import ContextVar
 from typing import Literal, Protocol, TypeAlias, runtime_checkable
 
 from ml_switcheroo_ir import AttributeValue
@@ -26,6 +28,25 @@ from zero_pax.types import (
 )
 
 _SHARED_WEIGHT_REGISTRY: dict[tuple[str, str, tuple[int, ...]], Tensor] = {}
+_FUNCTIONAL_BUFFER_SINK: ContextVar[dict[int, dict[str, Tensor]] | None] = ContextVar(
+    "zero_pax_functional_buffer_sink",
+    default=None,
+)
+
+
+@contextlib.contextmanager
+def capture_functional_buffer_updates() -> Iterator[dict[int, dict[str, Tensor]]]:
+    """Capture `BasePraxisLayer.update_buffer` transitions functionally without mutating layer state.
+
+    Yields:
+        Dictionary keyed by `id(layer)` mapping buffer names to updated `Tensor` values.
+    """
+    sink: dict[int, dict[str, Tensor]] = {}
+    token = _FUNCTIONAL_BUFFER_SINK.set(sink)
+    try:
+        yield sink
+    finally:
+        _FUNCTIONAL_BUFFER_SINK.reset(token)
 
 
 class BasePraxisLayer(BaseModel):
@@ -45,7 +66,8 @@ class BasePraxisLayer(BaseModel):
         activation_split_dims_mapping: Activation sharding specification.
         parent: Optional parent layer in the module hierarchy.
         name: Optional instance name of the layer.
-        params: Dictionary of registered `BaseParameter` instances on this layer.
+        params: Dictionary of trainable `BaseParameter` instances on this layer.
+        non_trainable_buffers: Dictionary of non-trainable mutable state buffers on this layer.
         sublayers: Dictionary of instantiated child `CallableLayer` instances keyed by name.
         _is_setup: Private boolean tracking whether `setup()` has been invoked on this instance.
     """
@@ -68,14 +90,56 @@ class BasePraxisLayer(BaseModel):
     parent: BasePraxisLayer | None = None
     name: str | None = None
     params: dict[str, BaseParameter] = Field(default_factory=dict, exclude=True)
+    non_trainable_buffers: dict[str, BaseParameter] = Field(default_factory=dict, exclude=True)
     sublayers: dict[str, CallableLayer] = Field(default_factory=dict, exclude=True)
     _is_setup: bool = PrivateAttr(default=False)
 
+    def _link_declared_child(self, child_key: str, child: BasePraxisLayer) -> None:
+        """Parent-link and setup a declared `BasePraxisLayer` field into `self.sublayers`.
+
+        Args:
+            child_key: Sublayer registration key.
+            child: Child `BasePraxisLayer` instance declared on `self`.
+        """
+        if all(existing is not child for existing in self.sublayers.values()):
+            child.parent = self
+            if child.name is None:
+                child.name = child_key
+            self.sublayers[child_key] = child
+        child._ensure_setup()
+        prefix = f"{child.name}/" if child.name else ""
+        for p_name, p_val in list(child.params.items()):
+            scoped = f"{prefix}{p_name}"
+            if scoped not in self.params:
+                self.register_parameter(scoped, p_val())
+        for b_name, b_val in list(child.non_trainable_buffers.items()):
+            scoped_b = f"{prefix}{b_name}"
+            if scoped_b not in self.non_trainable_buffers:
+                self.register_buffer(scoped_b, b_val())
+
+    def _sync_declared_sublayers(self) -> None:
+        """Discover non-template `BasePraxisLayer` fields (and sequences thereof) and register them in `self.sublayers`."""
+        for field_name, field_val in self:
+            if field_name in (
+                "parent",
+                "params",
+                "non_trainable_buffers",
+                "sublayers",
+            ) or field_name.endswith("_tpl"):
+                continue
+            if isinstance(field_val, BasePraxisLayer):
+                self._link_declared_child(field_name, field_val)
+            elif isinstance(field_val, (list, tuple)):
+                for idx, item in enumerate(field_val):
+                    if isinstance(item, BasePraxisLayer):
+                        self._link_declared_child(f"{field_name}_{idx}", item)
+
     def _ensure_setup(self) -> None:
-        """Invoke `self.setup()` once prior to parameter or sub-layer resolution."""
+        """Invoke `self.setup()` once and synchronize declared child layers prior to resolution."""
         if not self._is_setup:
             self._is_setup = True
             self.setup()
+            self._sync_declared_sublayers()
 
     def _build_ir_metadata(self) -> dict[str, AttributeValue]:
         """Collect sharding, mesh, and regularization metadata for IR node annotations.
@@ -132,7 +196,7 @@ class BasePraxisLayer(BaseModel):
         return _ops.asarray(x)
 
     def register_parameter(self, name: str, value: TensorOrScalar) -> None:
-        """Register a named parameter in `self.params` and propagate to `self.parent` if attached.
+        """Register a named trainable parameter in `self.params` and propagate to `self.parent`.
 
         Args:
             name: Parameter identifier string.
@@ -143,13 +207,44 @@ class BasePraxisLayer(BaseModel):
             prefix = f"{self.name}/" if self.name else ""
             self.parent.register_parameter(f"{prefix}{name}", value)
 
+    def register_buffer(self, name: str, value: TensorOrScalar) -> None:
+        """Register a non-trainable state buffer in `self.non_trainable_buffers` and propagate to `self.parent`.
+
+        Args:
+            name: Buffer identifier string.
+            value: Initial buffer value wrapped in a `BaseParameter`.
+        """
+        self.non_trainable_buffers[name] = BaseParameter(value)
+        if self.parent is not None:
+            prefix = f"{self.name}/" if self.name else ""
+            self.parent.register_buffer(f"{prefix}{name}", value)
+
+    def update_buffer(self, name: str, value: TensorOrScalar) -> None:
+        """Update a non-trainable buffer in eager mode or record a functional update during `pure_forward`.
+
+        Never mutates `self.params`, and never overwrites `self.non_trainable_buffers` with
+        `ProxyTensor`s during AoT graph tracing.
+
+        Args:
+            name: Buffer identifier string.
+            value: Updated buffer tensor or scalar value.
+        """
+        val_t = _ops.asarray(value)
+        sink = _FUNCTIONAL_BUFFER_SINK.get()
+        if sink is not None:
+            layer_updates = sink.setdefault(id(self), {})
+            layer_updates[name] = val_t
+            return
+        if _ops.get_eager_mode() and not _ops.is_traced_tensor(val_t):
+            self.register_buffer(name, val_t)
+
     def create_variable(
         self,
         name: str,
         shape: Sequence[int],
         init: WeightInit | None = None,
     ) -> Tensor:
-        """Create and register a named tensor parameter initialized according to `init` or `params_init`.
+        """Create and register a named trainable tensor parameter in `self.params`.
 
         Args:
             name: Parameter identifier string.
@@ -157,7 +252,7 @@ class BasePraxisLayer(BaseModel):
             init: Optional explicit `WeightInit` override.
 
         Returns:
-            Initialized `Tensor` stored in `self.params[name]`.
+            Initialized `Tensor` stored in `self.params[name]` (registered as graph input if tracing).
         """
         self._ensure_setup()
         target_shape = tuple(int(d) for d in shape)
@@ -168,6 +263,29 @@ class BasePraxisLayer(BaseModel):
         self.register_parameter(name, tensor)
         return _ops.register_graph_input(tensor, name=name, metadata=self._build_ir_metadata())
 
+    def create_buffer(
+        self,
+        name: str,
+        shape: Sequence[int],
+        init: WeightInit | None = None,
+    ) -> Tensor:
+        """Create and register a named non-trainable state buffer in `self.non_trainable_buffers`.
+
+        Args:
+            name: Buffer identifier string.
+            shape: Target buffer dimensions.
+            init: Optional explicit `WeightInit` override.
+
+        Returns:
+            Initialized `Tensor` stored in `self.non_trainable_buffers[name]`.
+        """
+        self._ensure_setup()
+        target_shape = tuple(int(d) for d in shape)
+        initializer = init if init is not None else WeightInit(method="zeros")
+        tensor = initializer.init_tensor(target_shape, dtype=self.dtype)
+        self.register_buffer(name, tensor)
+        return _ops.register_graph_input(tensor, name=name, metadata=self._build_ir_metadata())
+
     def get_variable(
         self,
         name: str,
@@ -175,7 +293,7 @@ class BasePraxisLayer(BaseModel):
         explicit: TensorOrScalar | None = None,
         init: WeightInit | None = None,
     ) -> Tensor:
-        """Resolve a weight tensor from an explicit override, registered parameter, parent scope, or initializer.
+        """Resolve a trainable weight tensor from override, `self.params`, parent scope, or initializer.
 
         Args:
             name: Parameter identifier string.
@@ -220,6 +338,51 @@ class BasePraxisLayer(BaseModel):
                             resolved, name=name, metadata=self._build_ir_metadata()
                         )
         return self.create_variable(name, shape, init=init)
+
+    def get_buffer(
+        self,
+        name: str,
+        shape: Sequence[int],
+        explicit: TensorOrScalar | None = None,
+        init: WeightInit | None = None,
+    ) -> Tensor:
+        """Resolve a non-trainable state buffer from override, `self.non_trainable_buffers`, parent scope, or initializer.
+
+        Args:
+            name: Buffer identifier string.
+            shape: Target buffer shape if initialization is required.
+            explicit: Optional caller-supplied buffer tensor override.
+            init: Optional explicit `WeightInit` strategy.
+
+        Returns:
+            Resolved `Tensor` state buffer.
+        """
+        self._ensure_setup()
+        target_shape = tuple(int(d) for d in shape)
+        if explicit is not None:
+            exp_t = _ops.asarray(explicit)
+            return _ops.register_graph_input(exp_t, name=name, metadata=self._build_ir_metadata())
+        if name in self.non_trainable_buffers:
+            cached = _ops.asarray(self.non_trainable_buffers[name]())
+            if cached.shape == target_shape:
+                return _ops.register_graph_input(
+                    cached, name=name, metadata=self._build_ir_metadata()
+                )
+        if self.parent is not None:
+            curr: BasePraxisLayer | None = self
+            scoped_name = name
+            while curr is not None and curr.parent is not None:
+                prefix = f"{curr.name}/" if curr.name else ""
+                scoped_name = f"{prefix}{scoped_name}"
+                curr = curr.parent
+                if scoped_name in curr.non_trainable_buffers:
+                    resolved = _ops.asarray(curr.non_trainable_buffers[scoped_name]())
+                    if resolved.shape == target_shape:
+                        self.non_trainable_buffers[name] = BaseParameter(resolved)
+                        return _ops.register_graph_input(
+                            resolved, name=name, metadata=self._build_ir_metadata()
+                        )
+        return self.create_buffer(name, shape, init=init)
 
     def get_sublayer(
         self,
@@ -385,8 +548,11 @@ class _CallableFnAdapter:
             and isinstance(self._fn, _BinaryFnProtocol)
         ):
             return _ops.asarray(self._fn(inputs, args[0]))
-        assert isinstance(self._fn, CallableLayerProtocol)
-        return _ops.asarray(self._fn(inputs, *args, **kwargs))
+        return (
+            _ops.asarray(self._fn(inputs, *args, **kwargs))
+            if isinstance(self._fn, CallableLayerProtocol)
+            else _ops.asarray(inputs)
+        )
 
 
 def instantiate_layer(
@@ -441,5 +607,6 @@ __all__ = [
     "LayerOutput",
     "LayerTpl",
     "as_tensor_if_present",
+    "capture_functional_buffer_updates",
     "instantiate_layer",
 ]

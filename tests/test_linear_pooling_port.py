@@ -121,7 +121,7 @@ def test_feedforward_and_mlp_block() -> None:
     np.testing.assert_allclose(
         ff_inits(np.ones((2, 4), dtype=np.float32)), np.full((2, 4), 6.0), atol=1e-5
     )
-    assert "checkpoint_policy" in ff_inits.params
+    assert "checkpoint_policy" not in ff_inits.params
 
 
 def test_per_dim_scale() -> None:

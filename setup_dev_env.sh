@@ -49,8 +49,8 @@ _bootstrap_venv() {
         "griffe @ git+https://github.com/SamuelMarks/griffe.git@rest"
     fi
     "$uv_bin" pip install --python "$target_venv/bin/python" --quiet \
-      "ml-switcheroo-ir @ https://github.com/SamuelMarks/ml-switcheroo-ir/releases/download/v0.0.9/ml_switcheroo_ir-0.0.9-py3-none-any.whl" \
-      "ml-switcheroo-compiler @ https://github.com/SamuelMarks/ml-switcheroo-compiler/releases/download/v0.0.4/ml_switcheroo_compiler-0.0.4-py3-none-any.whl"
+      "ml-switcheroo-ir @ https://github.com/SamuelMarks/ml-switcheroo-ir/releases/download/v0.0.10/ml_switcheroo_ir-0.0.10-py3-none-any.whl" \
+      "ml-switcheroo-compiler @ https://github.com/SamuelMarks/ml-switcheroo-compiler/releases/download/v0.0.5/ml_switcheroo_compiler-0.0.5-py3-none-any.whl"
     "$uv_bin" pip install --python "$target_venv/bin/python" --quiet --no-deps \
       "ml-ecosystem-snapshots @ https://github.com/SamuelMarks/ml-ecosystem-snapshots/releases/download/v0.0.9/ml_ecosystem_snapshots-0.0.9-py3-none-any.whl" \
       "zero-jax @ https://github.com/SamuelMarks/zero-jax/releases/download/v0.12.1/zero_jax-0.12.1-py3-none-any.whl" \
@@ -66,8 +66,8 @@ _bootstrap_venv() {
       build hatchling hatch-requirements-txt editables \
       "cdd @ https://github.com/offscale/cdd-python/releases/download/v0.0.99rc46/cdd-0.0.99rc46-py3-none-any.whl"
     "$target_venv/bin/pip" install --quiet \
-      "ml-switcheroo-ir @ https://github.com/SamuelMarks/ml-switcheroo-ir/releases/download/v0.0.9/ml_switcheroo_ir-0.0.9-py3-none-any.whl" \
-      "ml-switcheroo-compiler @ https://github.com/SamuelMarks/ml-switcheroo-compiler/releases/download/v0.0.4/ml_switcheroo_compiler-0.0.4-py3-none-any.whl"
+      "ml-switcheroo-ir @ https://github.com/SamuelMarks/ml-switcheroo-ir/releases/download/v0.0.10/ml_switcheroo_ir-0.0.10-py3-none-any.whl" \
+      "ml-switcheroo-compiler @ https://github.com/SamuelMarks/ml-switcheroo-compiler/releases/download/v0.0.5/ml_switcheroo_compiler-0.0.5-py3-none-any.whl"
     "$target_venv/bin/pip" install --quiet --no-deps \
       "ml-ecosystem-snapshots @ https://github.com/SamuelMarks/ml-ecosystem-snapshots/releases/download/v0.0.9/ml_ecosystem_snapshots-0.0.9-py3-none-any.whl" \
       "zero-jax @ https://github.com/SamuelMarks/zero-jax/releases/download/v0.12.1/zero_jax-0.12.1-py3-none-any.whl" \
@@ -103,8 +103,8 @@ fi
 echo "Setting up local editable environment..."
 pip uninstall -y zero-flax ml-switcheroo >/dev/null 2>&1 || true
 pip install build hatchling hatch-requirements-txt editables pydantic
-pip install https://github.com/SamuelMarks/ml-switcheroo-ir/releases/download/v0.0.9/ml_switcheroo_ir-0.0.9-py3-none-any.whl
-pip install https://github.com/SamuelMarks/ml-switcheroo-compiler/releases/download/v0.0.4/ml_switcheroo_compiler-0.0.4-py3-none-any.whl
+pip install https://github.com/SamuelMarks/ml-switcheroo-ir/releases/download/v0.0.10/ml_switcheroo_ir-0.0.10-py3-none-any.whl
+pip install https://github.com/SamuelMarks/ml-switcheroo-compiler/releases/download/v0.0.5/ml_switcheroo_compiler-0.0.5-py3-none-any.whl
 pip install https://github.com/offscale/cdd-python/releases/download/v0.0.99rc46/cdd-0.0.99rc46-py3-none-any.whl || true
 pip install --no-deps https://github.com/SamuelMarks/ml-ecosystem-snapshots/releases/download/v0.0.9/ml_ecosystem_snapshots-0.0.9-py3-none-any.whl
 pip install --no-deps \

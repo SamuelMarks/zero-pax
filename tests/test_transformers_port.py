@@ -370,7 +370,10 @@ def test_language_and_sequence_models() -> None:
         nsp_weight=0.5,
     )
     np.testing.assert_allclose(bert_aug(x_tr), x_tr)
-    assert "bert_loss_meta" in bert_aug.params
+    assert (
+        "bert_loss_meta" in bert_aug.non_trainable_buffers
+        and "bert_loss_meta" not in bert_aug.params
+    )
     bert_force = BertModel(lm_tpl=Identity(), force_mask_generation=True, mask_token_id=9)
     assert bert_force(np.array([[1, 2, 3]], dtype=np.int32)).shape == (1, 3)
 
@@ -384,7 +387,7 @@ def test_language_and_sequence_models() -> None:
         params_init=WeightInit(method="ones", scale=0.25),
     )
     assert ffn_drops(x_tr).shape == (2, 3, 4)
-    assert "gshard_fan_in_init" in ffn_drops.params
+    assert "gshard_fan_in_init" not in ffn_drops.params
 
     moe_full = TransformerFeedForwardMoe(
         input_dims=4,
@@ -399,8 +402,8 @@ def test_language_and_sequence_models() -> None:
         params_init=WeightInit(method="ones", scale=0.25),
     )
     assert moe_full(x_tr, paddings=np.zeros((2, 3), dtype=np.float32)).shape == (2, 3, 4)
-    assert "aux_loss" in moe_full.params
-    assert "moe_routing_meta" in moe_full.params
+    assert "aux_loss" in moe_full.non_trainable_buffers and "aux_loss" not in moe_full.params
+    assert "moe_routing_meta" in moe_full.non_trainable_buffers
     moe_no_aux = TransformerFeedForwardMoe(
         input_dims=4, hidden_dims=4, num_experts=2, moe_load_balance_loss_weight=None
     )
@@ -414,7 +417,7 @@ def test_language_and_sequence_models() -> None:
         allow_skip_cross_attention=True,
     )
     assert tr_meta(x_tr).shape == (2, 3, 4)
-    assert "transformer_meta" in tr_meta.params
+    assert "transformer_meta" not in tr_meta.params
 
     st_drop = StackedTransformer(
         num_layers=1,
@@ -425,7 +428,7 @@ def test_language_and_sequence_models() -> None:
         packed_input=True,
     )
     assert st_drop(x_tr).shape == (2, 3, 4)
-    assert "stack_meta" in st_drop.params
+    assert "stack_meta" not in st_drop.params
 
     st_rep_inter = StackedTransformerRepeated(
         sub_tpl=Identity(),
@@ -452,7 +455,7 @@ def test_language_and_sequence_models() -> None:
         stream_io=True,
     )
     assert pipe_mb(x_tr).shape == (2, 3, 4)
-    assert "pipeline_tr_meta" in pipe_mb.params
+    assert "pipeline_tr_meta" in pipe_mb.non_trainable_buffers
 
     pipe_mb_sz = PipelinedTransformer(
         pipeline_stage=StackedTransformer(num_layers=1, model_dims=4),
@@ -474,11 +477,11 @@ def test_language_and_sequence_models() -> None:
         labels=np.array([[1, 2, 3], [2, 3, 0]], dtype=np.int32),
     )
     assert loss_lm_opts.shape == (2, 3)
-    assert "activations" in lm_opts.params
+    assert "activations" not in lm_opts.params
 
     ed_packed = TransformerEncoderDecoder(model_dims=4, packed_input=True)
     assert ed_packed(x_tr).shape == (2, 3, 4)
-    assert "enc_dec_packed" in ed_packed.params
+    assert "enc_dec_packed" in ed_packed.non_trainable_buffers
 
     lm_task = LanguageModel(
         lm_tpl=Identity(),
@@ -489,7 +492,10 @@ def test_language_and_sequence_models() -> None:
         z_loss_weight=0.01,
     )
     np.testing.assert_allclose(lm_task(x_tr), x_tr)
-    assert "predictions" in lm_task.params and "num_tokens" in lm_task.params
+    assert (
+        "predictions" in lm_task.non_trainable_buffers
+        and "num_tokens" in lm_task.non_trainable_buffers
+    )
 
     dpo_tc = LanguageModelDPO(
         mdl=Identity(),
@@ -497,7 +503,7 @@ def test_language_and_sequence_models() -> None:
         apply_eval_sample_weights=True,
     )
     np.testing.assert_allclose(dpo_tc(x_tr), x_tr)
-    assert "dpo_eval_weights" in dpo_tc.params
+    assert "dpo_eval_weights" in dpo_tc.non_trainable_buffers
 
     seq_task = SequenceModel(
         model_tpl=Identity(),
@@ -506,4 +512,7 @@ def test_language_and_sequence_models() -> None:
         label_smoothing_prob=0.1,
     )
     np.testing.assert_allclose(seq_task(x_tr), x_tr)
-    assert "predictions" in seq_task.params and "seq_model_meta" in seq_task.params
+    assert (
+        "predictions" in seq_task.non_trainable_buffers
+        and "seq_model_meta" in seq_task.non_trainable_buffers
+    )

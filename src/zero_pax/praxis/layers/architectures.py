@@ -429,7 +429,7 @@ class ResNet(BasePraxisLayer):
                 )
                 out = stage_blk(out)
             if self.return_block_features:
-                self.register_parameter(f"block_feature_{s_idx}", out)
+                self.update_buffer(f"block_feature_{s_idx}", out)
 
         if self.output_spatial_pooling_params is not None:
             pool_exit = self.get_sublayer(
@@ -549,7 +549,7 @@ class Conformer(BasePraxisLayer):
             self.conv_residual_dropout if self.conv_residual_dropout is not None else base_drop
         )
         if self.remat:
-            self.register_parameter("remat_enabled", 1.0)
+            self.update_buffer("remat_enabled", 1.0)
 
         act_tpl = self.ff_activation_tpl if self.ff_activation_tpl is not None else Swish()
 
@@ -574,6 +574,7 @@ class Conformer(BasePraxisLayer):
             input_dim=d_model,
             num_heads=n_heads,
             dim_per_head=max(1, d_model // n_heads),
+            decode_cache=False,
             atten_dropout_prob=eff_atten_drop,
             params_init=self.params_init,
         )
@@ -919,7 +920,7 @@ class VisionTransformer(BasePraxisLayer):
             ViT output representation `Tensor`.
         """
         if self.full_data_parallel_on_entry_exit:
-            self.register_parameter("full_data_parallel", 1.0)
+            self.update_buffer("full_data_parallel", 1.0)
         entry = self.get_sublayer(
             "entry", self.entry_layers_tpl, VitEntryLayers(params_init=self.params_init)
         )

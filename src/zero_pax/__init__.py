@@ -156,7 +156,7 @@ def _collect_layer_params(
     Returns:
         Dictionary mapping scoped parameter names to `Tensor` values.
     """
-    layer.setup()
+    layer._ensure_setup()
     collected: dict[str, Tensor] = {
         f"{prefix}{name}": _ops.asarray(param()) for name, param in layer.params.items()
     }

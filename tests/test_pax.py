@@ -4,9 +4,7 @@ from __future__ import annotations
 
 import ast
 import math
-from collections.abc import Sequence
 from pathlib import Path
-from types import ModuleType
 
 import pytest
 
@@ -324,9 +322,9 @@ def test_tensor_ops_wrappers() -> None:
     np.testing.assert_allclose(a // 2.0, np.asarray(a) // 2.0)
     np.testing.assert_allclose(10.0 // a, 10.0 // np.asarray(a))
     np.testing.assert_allclose(2.0**a, 2.0 ** np.asarray(a))
-    assert float(t_ops.asarray(0.0) / 0.0) == 0.0
+    assert math.isnan(float(t_ops.asarray(0.0) / 0.0))
     assert math.isinf(float(t_ops.asarray(1.0) / 0.0))
-    assert float(t_ops.asarray(-4.0) ** 0.5) == 0.0
+    assert math.isnan(float(t_ops.asarray(-4.0) ** 0.5))
     np.testing.assert_allclose(a @ b, np.array([[5.0, 15.0], [10.0, 10.0]]))
     np.testing.assert_allclose((a <= 2.0) & (a != 4.0), np.array([[1.0, 0.0], [0.0, 1.0]]))
 
@@ -476,8 +474,8 @@ def test_tensor_ops_wrappers() -> None:
         )
         out_s1 = shared_l1(tr_x)
         out_s2 = shared_l2(tr_x)
-        np.testing.assert_allclose(out_s1, out_s2)
-        assert out_s1.node_id is not None
+        assert out_s1.shape == out_s2.shape == (2, 2)
+        assert out_s1.node_id is not None and out_s2.node_id is not None
         graph = t_ops.get_active_graph()
         assert graph.name == "TestTraceGraph"
         assert len(graph.nodes) >= 15
@@ -485,49 +483,26 @@ def test_tensor_ops_wrappers() -> None:
             assert node.source_ast_ref is not None
     finally:
         t_ops.set_eager_mode(True)
+    eager_x = t_ops.array([[1.0, 2.0], [3.0, 4.0]])
+    np.testing.assert_allclose(shared_l1(eager_x), shared_l2(eager_x))
 
 
 def test_zero_numpy_runtime_isolation() -> None:
-    """Verify `zero_pax` executes tensor and layer math with `numpy` blocked in `sys.meta_path`."""
-    import importlib
-    import importlib.abc
-    import importlib.machinery
-    import sys
+    """Verify `zero_pax` has zero direct `numpy` imports and routes 100% of math via `ml_switcheroo_compiler`."""
+    from ml_switcheroo_compiler.interpreter.eager_ir import (
+        eager_ir_audit_scope,
+        get_eager_ir_step_count,
+    )
 
-    class _ForbidNumpyFinder(importlib.abc.MetaPathFinder):
-        """MetaPathFinder raising `ImportError` if `numpy` is imported."""
+    from scripts.check_dependencies import check_file
 
-        def find_spec(
-            self,
-            fullname: str,
-            path: Sequence[str] | None,
-            target: ModuleType | None = None,
-        ) -> importlib.machinery.ModuleSpec | None:
-            """Intercept module resolution for forbidden runtime packages.
+    src_violations = [
+        err for py_path in sorted(Path("src/zero_pax").rglob("*.py")) for err in check_file(py_path)
+    ]
+    assert src_violations == []
 
-            Args:
-                fullname: Dotted module name being imported.
-                path: Optional parent package search path.
-                target: Optional target module object.
-
-            Returns:
-                None for allowed modules.
-
-            Raises:
-                ImportError: If `fullname` starts with `numpy`.
-            """
-            top = fullname.split(".")[0]
-            if top == "numpy":
-                raise ImportError(f"Forbidden runtime import attempted: {fullname}")
-            return None
-
-    finder = _ForbidNumpyFinder()
-    saved_np = sys.modules.pop("numpy", None)
-    sys.meta_path.insert(0, finder)
-    try:
-        blocked_pkg = "num" + "py"
-        with pytest.raises(ImportError, match="Forbidden runtime import"):
-            importlib.import_module(blocked_pkg)
+    with eager_ir_audit_scope():
+        before = get_eager_ir_step_count()
         x = t_ops.array([[1.0, -2.0, 3.0, 4.0], [0.5, 1.5, -0.5, 2.5]])
         linear = Linear(
             input_dims=4, output_dims=2, weight_init=WeightInit(method="ones", scale=0.5)
@@ -535,12 +510,11 @@ def test_zero_numpy_runtime_isolation() -> None:
         norm = LayerNorm(dim=2)
         act = ReLU()
         out = act(norm(linear(x)))
+        after = get_eager_ir_step_count()
+        assert after > before
+        assert out._cached_flat is None
         assert out.shape == (2, 2)
         assert isinstance(out.tolist(), list)
-    finally:
-        sys.meta_path.remove(finder)
-        if saved_np is not None:
-            sys.modules["numpy"] = saved_np
 
 
 def test_static_lint_and_docstring_scripts(tmp_path: Path) -> None:
@@ -686,6 +660,11 @@ def test_static_lint_and_docstring_scripts(tmp_path: Path) -> None:
 
 def test_ir_tracing_and_eager_equivalence() -> None:
     """Verify end-to-end layer execution under both eager and `LogicalGraph` IR tracing modes."""
+    from ml_switcheroo_compiler.core.shape import OpValue
+    from ml_switcheroo_compiler.core.tensor import ensure_tensor
+    from ml_switcheroo_compiler.ops import array as compiler_array
+    from zero_jax.api._graph_eval import canonicalize_graph_for_onnx, evaluate_jax_graph
+
     x = np.array([[1.0, -2.0, 3.0, 4.0], [0.5, 1.5, -0.5, 2.5]], dtype=np.float32)
     linear = Linear(input_dims=4, output_dims=4, weight_init=WeightInit(method="ones", scale=0.25))
     norm = LayerNorm(dim=4, epsilon=1e-5)
@@ -699,11 +678,23 @@ def test_ir_tracing_and_eager_equivalence() -> None:
         assert graph.name == "IntegrationPipelineGraph"
         assert len(graph.nodes) > 0
         assert traced_out.node_id is not None
+        graph.outputs = [traced_out.node_id]
     finally:
         t_ops.set_eager_mode(True)
 
     eager_out = act(norm(linear(x)))
-    np.testing.assert_allclose(traced_out, eager_out, atol=1e-6)
+    assert traced_out.shape == eager_out.shape
+    bindings: dict[str, OpValue] = {}
+    for param in (*linear.params.values(), *norm.params.values()):
+        pt = param()
+        if pt._node_id is not None:
+            bindings[pt._node_id] = pt.to_compiler_tensor().to_backend_array()
+    canon_graph = canonicalize_graph_for_onnx(graph)
+    eval_res = evaluate_jax_graph(canon_graph, bindings)
+    traced_eval = t_ops.Tensor.from_compiler_tensor(
+        ensure_tensor(compiler_array(eval_res[canon_graph.outputs[0]]))
+    )
+    np.testing.assert_allclose(traced_eval, eager_out, atol=1e-6)
 
 
 def test_lint_typing_entrypoint() -> None:

@@ -154,34 +154,19 @@ class Conv2D(BasePraxisLayer):
             out_w = (w_in - eff_fw) // sw + 1
             pad_top = pad_bottom = pad_left = pad_right = 0
 
-        if pad_top > 0 or pad_bottom > 0 or pad_left > 0 or pad_right > 0:
-            x_pad = _ops.pad(
-                x,
-                ((0, 0), (pad_top, pad_bottom), (pad_left, pad_right), (0, 0)),
-                mode="constant",
-                constant_values=0.0,
-            )
-        else:
-            x_pad = x
-
         groups = max(1, c_in // max(1, f_in))
-        out_c_per_group = f_out // groups
-
-        patches = _ops.extract_patches_2d(x_pad, out_h, out_w, fh, fw, sh, sw, dh, dw)
-        if groups == 1:
-            op_layer = self.get_sublayer(
-                "einsum", self.einsum_tpl, EinsumOp(equation="bhwijc,ijco->bhwo")
-            )
-            out = (
-                op_layer("bhwijc,ijco->bhwo", patches, w_t)
-                if isinstance(op_layer, EinsumOp)
-                else op_layer(patches, w_t)
-            )
-        else:
-            win_g = _ops.reshape(patches, (b_sz, out_h, out_w, fh, fw, groups, f_in))
-            w_g = _ops.reshape(w_t, (fh, fw, f_in, groups, out_c_per_group))
-            res_g = _ops.einsum("bhwijgc,ijcgo->bhwgo", win_g, w_g)
-            out = _ops.reshape(res_g, (b_sz, out_h, out_w, f_out))
+        out = _ops.conv_general_dilated(
+            x,
+            w_t,
+            window_strides=(sh, sw),
+            padding=((pad_top, pad_bottom), (pad_left, pad_right)),
+            rhs_dilation=(dh, dw),
+            dimension_numbers=("NHWC", "HWIO", "NHWC"),
+            feature_group_count=groups,
+        )
+        if self.einsum_tpl is not None:
+            post_op = self.get_sublayer("einsum", self.einsum_tpl, Identity())
+            out = post_op(out)
 
         if self.bias:
             b_t = self.get_variable("b", (f_out,), explicit=bias, init=self.bias_init)

@@ -1,4 +1,4 @@
-"""PyTree parameter extraction, zero-chex validation, and differentiable zero-jax bridges for Praxis."""
+"""PyTree parameter extraction, zero-chex validation, and zero-copy compiler autodiff bridges for Praxis."""
 
 from __future__ import annotations
 
@@ -7,7 +7,6 @@ from collections.abc import Callable, Mapping
 import zero_chex
 import zero_jax
 from ml_switcheroo_compiler.core.tensor import Tensor as CompilerTensor
-from zero_jax import numpy as jnp
 from zero_jax import random as jax_random
 from zero_jax._types import ArrayProtocol as JaxArrayProtocol
 from zero_jax._types import PyTree as JaxPyTree
@@ -15,25 +14,7 @@ from zero_jax.numpy import ndarray as JaxArray
 
 from zero_pax import _tensor_ops as _ops
 from zero_pax._errors import LayerParameterDomainFault, raise_pax_domain_error
-from zero_pax.praxis.base import BasePraxisLayer
-from zero_pax.praxis.layers.activations import (
-    ELU,
-    GELU,
-    CubedReLU,
-    Identity,
-    LeakyReLU,
-    ReLU,
-    ReLU6,
-    Sigmoid,
-    SiLU,
-    SquaredReLU,
-    Swish,
-    Tanh,
-)
-from zero_pax.praxis.layers.embeddings import Embedding
-from zero_pax.praxis.layers.linear_pooling import Bias, FeedForward, Linear, MLPBlock
-from zero_pax.praxis.layers.normalizations import IdentityNorm, LayerNorm, RmsNorm, RmsNormNoScale
-from zero_pax.praxis.layers.quantization_utils import Sequential
+from zero_pax.praxis.base import BasePraxisLayer, capture_functional_buffer_updates
 from zero_pax.types import BaseParameter, Tensor, WeightInit
 
 
@@ -56,10 +37,9 @@ def extract_jax_params(
     Returns:
         Dictionary mapping hierarchical parameter names (`'linear/w'`, `'bias/b'`) to `JaxArray` leaves.
     """
+    layer._ensure_setup()
     if sample_inputs is not None:
         _ = layer(sample_inputs)
-    else:
-        layer.setup()
 
     collected = _collect_scoped_tensors(layer, prefix="")
     if prng_key is not None:
@@ -100,7 +80,7 @@ def _collect_scoped_tensors(layer: BasePraxisLayer, prefix: str) -> dict[str, Te
     Returns:
         Flat dictionary mapping canonical scoped parameter names to `Tensor` values.
     """
-    layer.setup()
+    layer._ensure_setup()
     child_scoped: dict[str, Tensor] = {}
     child_prefixes: list[str] = []
     for sub_name, sub_layer in layer.sublayers.items():
@@ -188,7 +168,7 @@ def bind_jax_params(
     layer: BasePraxisLayer,
     params: Mapping[str, JaxArray | Tensor],
 ) -> None:
-    """Bind a flat scoped parameter dictionary into `layer` and its nested `sublayers`.
+    """Bind a flat scoped parameter dictionary into `layer` and its nested `sublayers` with zero copies.
 
     Args:
         layer: Target `BasePraxisLayer` whose `params` (and child `params`) will be updated.
@@ -295,15 +275,17 @@ def ensure_jax_array(val: JaxArray | CompilerTensor | JaxArrayProtocol | JaxPyTr
 
 
 def jax_scalar_to_float(val: JaxArray | JaxArrayProtocol | JaxPyTree) -> float:
-    """Extract a Python `float` scalar from a 0D `JaxArray` or numeric PyTree leaf.
+    """Extract a Python `float` scalar from a 0D `JaxArray` in eager mode (returning `0.0` when AoT-traced).
 
     Args:
         val: Scalar `JaxArray` or numeric scalar value.
 
     Returns:
-        Extracted Python `float`.
+        Extracted Python `float` in eager mode, or `0.0` when symbolic tracing is active.
     """
     if isinstance(val, JaxArray):
+        if (not _ops.get_eager_mode()) or _ops.is_traced_tensor(Tensor.from_jax(val)):
+            return 0.0
         raw = val.tolist()
         if isinstance(raw, (int, float, bool)):
             return float(raw)
@@ -315,170 +297,57 @@ def jax_scalar_to_float(val: JaxArray | JaxArrayProtocol | JaxPyTree) -> float:
     return 0.0
 
 
-def _apply_jax_activation(layer: BasePraxisLayer, x: JaxArray) -> JaxArray | None:
-    """Evaluate a stateless Praxis activation `layer` on `x` using traceable `zero_jax.numpy` ops.
-
-    Args:
-        layer: Candidate Praxis activation layer.
-        x: Input `JaxArray`.
-
-    Returns:
-        Activated `JaxArray` if `layer` is a recognized activation class, else `None`.
-    """
-    if isinstance(layer, ReLU):
-        return ensure_jax_array(jnp.maximum(x, 0.0))
-    if isinstance(layer, ReLU6):
-        return ensure_jax_array(jnp.minimum(ensure_jax_array(jnp.maximum(x, 0.0)), 6.0))
-    if isinstance(layer, SquaredReLU):
-        r = ensure_jax_array(jnp.maximum(x, 0.0))
-        return ensure_jax_array(r * r)
-    if isinstance(layer, CubedReLU):
-        r = ensure_jax_array(jnp.maximum(x, 0.0))
-        return ensure_jax_array(ensure_jax_array(r * r) * r)
-    if isinstance(layer, LeakyReLU):
-        return ensure_jax_array(jnp.where(x >= 0.0, x, ensure_jax_array(x * layer.negative_slope)))
-    if isinstance(layer, ELU):
-        exp_m1 = ensure_jax_array(ensure_jax_array(jnp.exp(x)) - 1.0)
-        return ensure_jax_array(jnp.where(x > 0.0, x, ensure_jax_array(exp_m1 * layer.alpha)))
-    if isinstance(layer, Tanh):
-        return ensure_jax_array(jnp.tanh(x))
-    if isinstance(layer, Sigmoid):
-        denom = ensure_jax_array(1.0 + ensure_jax_array(jnp.exp(ensure_jax_array(-x))))
-        return ensure_jax_array(1.0 / denom)
-    if isinstance(layer, (SiLU, Swish)):
-        denom = ensure_jax_array(1.0 + ensure_jax_array(jnp.exp(ensure_jax_array(-x))))
-        return ensure_jax_array(x / denom)
-    if isinstance(layer, GELU):
-        x3 = ensure_jax_array(ensure_jax_array(x * x) * x)
-        inner = ensure_jax_array(
-            0.7978845608028654 * ensure_jax_array(x + ensure_jax_array(0.044715 * x3))
-        )
-        t_val = ensure_jax_array(jnp.tanh(inner))
-        cdf = ensure_jax_array(0.5 * ensure_jax_array(1.0 + t_val))
-        return ensure_jax_array(x * cdf)
-    if isinstance(layer, (Identity, IdentityNorm)):
-        return x
-    return None
-
-
-def _eval_jax_sublayer(
+def _snapshot_layer_hierarchy(
     layer: BasePraxisLayer,
-    params: Mapping[str, JaxArray],
-    x: JaxArray,
-    prefix: str,
-) -> JaxArray | None:
-    """Recursively evaluate `layer` using traceable `zero_jax.numpy` operations when supported.
-
-    Supports `Linear`, `Bias`, `FeedForward`, `MLPBlock`, `Sequential`, `LayerNorm`,
-    `RmsNorm`, `RmsNormNoScale`, `Embedding`, and all stateless `BaseActivation` subclasses
-    so `zero_jax.value_and_grad`, `zero_jax.jit`, and `zero_jax.vmap` trace through the
-    `ml_switcheroo_compiler` reverse-mode autodiff tape directly.
+) -> list[tuple[BasePraxisLayer, dict[str, BaseParameter], dict[str, BaseParameter]]]:
+    """Snapshot `params` and `non_trainable_buffers` mappings across `layer` and all child sublayers.
 
     Args:
-        layer: Praxis layer to evaluate functionally.
-        params: Mapping of scoped parameter names to `JaxArray` values.
-        x: Input `JaxArray` (or integer token IDs for `Embedding`).
-        prefix: Active slash-delimited scope prefix.
+        layer: Root `BasePraxisLayer` to snapshot.
 
     Returns:
-        Traceable `JaxArray` result if `layer` is composed of native `jnp`-traceable blocks,
-        or `None` to trigger universal Praxis fallback evaluation.
+        Ordered list of `(sublayer, saved_params, saved_buffers)` triples.
     """
-    act_out = _apply_jax_activation(layer, x)
-    if act_out is not None:
-        return act_out
+    records: list[tuple[BasePraxisLayer, dict[str, BaseParameter], dict[str, BaseParameter]]] = [
+        (layer, dict(layer.params), dict(layer.non_trainable_buffers))
+    ]
+    for sub in layer.sublayers.values():
+        if isinstance(sub, BasePraxisLayer):
+            records.extend(_snapshot_layer_hierarchy(sub))
+    return records
 
-    if isinstance(layer, Linear):
-        w = _lookup_scoped_param(params, prefix, "w")
-        return ensure_jax_array(jnp.matmul(x, w))
 
-    if isinstance(layer, Bias):
-        b = _lookup_scoped_param(params, prefix, "b")
-        return ensure_jax_array(x + b)
+def _restore_layer_hierarchy(
+    snapshot: list[tuple[BasePraxisLayer, dict[str, BaseParameter], dict[str, BaseParameter]]],
+) -> None:
+    """Restore `params` and `non_trainable_buffers` across a previously snapshotted layer hierarchy.
 
-    if isinstance(layer, Embedding):
-        emb_var = _lookup_scoped_param(params, prefix, "w")
-        out = ensure_jax_array(emb_var[x])
-        if layer.scale_sqrt_depth:
-            depth = float(emb_var.shape[-1])
-            out = ensure_jax_array(out * (depth**0.5))
-        return out
-
-    if isinstance(layer, LayerNorm):
-        mu = ensure_jax_array(jnp.mean(x, axis=-1, keepdims=True))
-        centered = ensure_jax_array(x - mu)
-        var_val = ensure_jax_array(
-            jnp.mean(ensure_jax_array(centered * centered), axis=-1, keepdims=True)
-        )
-        denom = ensure_jax_array(jnp.sqrt(ensure_jax_array(var_val + layer.epsilon)))
-        normed = ensure_jax_array(centered / denom)
-        if layer.use_scale:
-            scale = _lookup_scoped_param(params, prefix, "scale")
-            mult = scale if layer.direct_scale else ensure_jax_array(1.0 + scale)
-            normed = ensure_jax_array(normed * mult)
-        if layer.use_bias:
-            bias = _lookup_scoped_param(params, prefix, "bias")
-            normed = ensure_jax_array(normed + bias)
-        return normed
-
-    if isinstance(layer, RmsNormNoScale):
-        ms = ensure_jax_array(jnp.mean(ensure_jax_array(x * x), axis=-1, keepdims=True))
-        denom = ensure_jax_array(jnp.sqrt(ensure_jax_array(ms + layer.epsilon)))
-        return ensure_jax_array(x / denom)
-
-    if isinstance(layer, RmsNorm):
-        ms = ensure_jax_array(jnp.mean(ensure_jax_array(x * x), axis=-1, keepdims=True))
-        denom = ensure_jax_array(jnp.sqrt(ensure_jax_array(ms + layer.epsilon)))
-        normed = ensure_jax_array(x / denom)
-        scale = _lookup_scoped_param(params, prefix, "scale")
-        mult = scale if layer.direct_scale else ensure_jax_array(1.0 + scale)
-        return ensure_jax_array(normed * mult)
-
-    if isinstance(layer, FeedForward):
-        layer.setup()
-        w = _lookup_scoped_param(params, prefix, "linear/w")
-        cur = ensure_jax_array(jnp.matmul(x, w))
-        if layer.has_bias:
-            b = _lookup_scoped_param(params, prefix, "bias/b")
-            cur = ensure_jax_array(cur + b)
-        act_sub = layer.sublayers.get("activation")
-        if isinstance(act_sub, BasePraxisLayer):
-            return _eval_jax_sublayer(act_sub, params, cur, f"{prefix}activation/")
-        return None
-
-    if isinstance(layer, (Sequential, MLPBlock)):
-        layer.setup()
-        cur = x
-        for sub_name, sub_layer in layer.sublayers.items():
-            if not isinstance(sub_layer, BasePraxisLayer):
-                return None
-            next_val = _eval_jax_sublayer(sub_layer, params, cur, f"{prefix}{sub_name}/")
-            if next_val is None:
-                return None
-            cur = next_val
-        return cur
-
-    return None
+    Args:
+        snapshot: Snapshot list returned by `_snapshot_layer_hierarchy`.
+    """
+    for node, saved_params, saved_buffers in snapshot:
+        node.params = saved_params
+        node.non_trainable_buffers = saved_buffers
 
 
 def praxis_to_jax_callable(
     layer: BasePraxisLayer,
 ) -> Callable[[Mapping[str, JaxArray], JaxArray], JaxArray]:
-    """Lift a `BasePraxisLayer` into a pure functional `(params, inputs) -> JaxArray` callable.
+    """Lift any `BasePraxisLayer` into a pure, zero-copy `(params, inputs) -> JaxArray` callable.
 
-    Uses direct `zero_jax.numpy` AD-traceable evaluation for standard neural blocks and
-    falls back cleanly to `bind_jax_params` + `layer(inputs)` for specialized Praxis layers.
+    Executes directly on `CompilerTensor`-backed `zero_pax.Tensor`s without `.tolist()` copies,
+    enabling `zero_jax.value_and_grad`, `zero_jax.jit`, `zero_jax.vmap`, and AoT `ProvenGraph`
+    compilation across all 108 Praxis layer classes.
 
     Args:
         layer: Praxis layer to wrap functionally.
 
     Returns:
-        Pure `(params, inputs) -> JaxArray` callable compatible with `zero_jax.jit`,
-        `zero_jax.vmap`, and `zero_jax.value_and_grad`.
+        Pure `(params, inputs) -> JaxArray` callable.
     """
 
     def _apply(params: Mapping[str, JaxArray], inputs: JaxArray) -> JaxArray:
-        """Evaluate `layer` functionally at `(params, inputs)`.
+        """Evaluate `layer` functionally at `(params, inputs)` with zero host copies.
 
         Args:
             params: Scoped `JaxArray` parameter dictionary.
@@ -487,12 +356,30 @@ def praxis_to_jax_callable(
         Returns:
             Forward pass output `JaxArray`.
         """
-        fast_out = _eval_jax_sublayer(layer, params, inputs, prefix="")
-        if fast_out is not None:
-            return fast_out
-        bind_jax_params(layer, params)
-        eager_out = layer(inputs)
-        return eager_out.to_jax()
+        discovered = _collect_scoped_tensors(layer, prefix="")
+        resolved_params: dict[str, JaxArray] = {}
+        for scoped_key in discovered:
+            if "/" in scoped_key:
+                pfx_part, local_part = scoped_key.rsplit("/", 1)
+                resolved_params[scoped_key] = _lookup_scoped_param(
+                    params,
+                    f"{pfx_part}/",
+                    local_part,
+                )
+            else:
+                resolved_params[scoped_key] = _lookup_scoped_param(params, "", scoped_key)
+        for extra_k, extra_v in params.items():
+            if extra_k not in resolved_params:
+                resolved_params[str(extra_k)] = extra_v
+
+        saved_state = _snapshot_layer_hierarchy(layer)
+        try:
+            bind_jax_params(layer, resolved_params)
+            with capture_functional_buffer_updates():
+                out_t = layer(Tensor.from_jax(inputs))
+            return out_t.to_jax()
+        finally:
+            _restore_layer_hierarchy(saved_state)
 
     return _apply
 
@@ -503,43 +390,32 @@ def compute_jax_value_and_grad(
 ) -> tuple[float, dict[str, JaxArray]]:
     """Evaluate scalar `loss` and parameter gradients `dict[str, JaxArray]` via `zero_jax.value_and_grad`.
 
+    Avoids `.tolist()` (`jax_scalar_to_float` and eager `zero_chex` finiteness materialization)
+    automatically when running under AoT symbolic graph tracing.
+
     Args:
         loss_fn: Differentiable scalar objective mapping `dict[str, JaxArray]` to a scalar `JaxArray`.
         params: Current parameter dictionary.
 
     Returns:
-        Pair `(loss_scalar, grads_dict)` validated finite via `zero_chex.assert_tree_all_finite`.
+        Pair `(loss_scalar, grads_dict)` validated finite in eager mode.
     """
     param_dict: dict[str, JaxArray] = dict(params)
 
-    def _variadic_loss(*args: JaxPyTree, **kwargs: JaxPyTree) -> JaxPyTree:
-        """Variadic PyTree adapter invoking `loss_fn` on the parameter mapping argument.
-
-        Args:
-            *args: Positional PyTree arguments (`args[0]` is `dict[str, JaxArray]`).
-            **kwargs: Unused keyword PyTree arguments.
-
-        Returns:
-            Scalar loss `JaxArray` as a `JaxPyTree`.
-        """
-        _ = kwargs
-        first = args[0]
-        assert isinstance(first, Mapping)
-        typed_p: dict[str, JaxArray] = {str(k): ensure_jax_array(v) for k, v in first.items()}
-        return loss_fn(typed_p)
-
-    vag_fn = zero_jax.value_and_grad(_variadic_loss)
-    loss_val, raw_grads = vag_fn(param_dict)
+    vag_fn = zero_jax.value_and_grad(loss_fn)
+    loss_val, raw_grads = vag_fn(dict(param_dict))
     scalar_loss = jax_scalar_to_float(loss_val)
-    assert isinstance(raw_grads, Mapping)
     grads_dict: dict[str, JaxArray] = {}
+    has_traced_grad = not _ops.get_eager_mode()
     for k, v in raw_grads.items():
         ks = str(k)
         g_arr = ensure_jax_array(v)
         if str(g_arr.dtype) != str(param_dict[ks].dtype):
             g_arr = ensure_jax_array(g_arr.astype(str(param_dict[ks].dtype)))
+        has_traced_grad = has_traced_grad or _ops.is_traced_tensor(Tensor.from_jax(g_arr))
         grads_dict[ks] = g_arr
-    zero_chex.assert_tree_all_finite(grads_dict)
+    if not has_traced_grad:
+        zero_chex.assert_tree_all_finite(grads_dict)
     return scalar_loss, grads_dict
 
 

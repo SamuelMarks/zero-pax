@@ -181,96 +181,95 @@ class WeightInit(BaseModel):
         Returns:
             Initialized `Tensor` with shape `tuple(shape)`.
         """
-        dims = tuple(int(d) for d in shape)
-        compiler_dtype = _ops.resolve_dtype(dtype)
-        method_lower = self.method.lower()
-        if method_lower == "zeros":
-            return _ops.zeros(dims, dtype=compiler_dtype)
-        if method_lower == "ones":
-            return _ops.ones(dims, dtype=compiler_dtype) * self.scale
-        if method_lower == "constant":
-            return _ops.full(dims, self.scale, dtype=compiler_dtype)
-        if self.scale == 0.0:
-            return _ops.zeros(dims, dtype=compiler_dtype)
+        with _ops.eager_execution_scope():
+            dims = tuple(int(d) for d in shape)
+            compiler_dtype = _ops.resolve_dtype(dtype)
+            method_lower = self.method.lower()
+            if method_lower == "zeros":
+                return _ops.zeros(dims, dtype=compiler_dtype)
+            if method_lower == "ones":
+                return _ops.ones(dims, dtype=compiler_dtype) * self.scale
+            if method_lower == "constant":
+                return _ops.full(dims, self.scale, dtype=compiler_dtype)
+            if self.scale == 0.0:
+                return _ops.zeros(dims, dtype=compiler_dtype)
 
-        total_elems = 1
-        for d in dims:
-            total_elems *= max(1, d)
+            total_elems = 1
+            for d in dims:
+                total_elems *= max(1, d)
 
-        fan_in = float(dims[0]) if len(dims) >= 1 else 1.0
-        fan_out = float(dims[-1]) if len(dims) >= 2 else fan_in
+            fan_in = float(dims[0]) if len(dims) >= 1 else 1.0
+            fan_out = float(dims[-1]) if len(dims) >= 2 else fan_in
 
-        base_seed = self.seed if self.seed is not None else 0
-        if prng_key is not None:
-            folded_raw = _jax_random.fold_in(prng_key, base_seed)
-            assert isinstance(folded_raw, JaxArray)
-            folded = Tensor.from_jax(folded_raw)
-            k0, k1 = int(folded.flat_data[0]), int(folded.flat_data[1])
-            seed_offset = float(abs(k0 * 31 + k1) % 997)
-        else:
-            seed_offset = float(base_seed % 997)
-        indices = _ops.arange(1, total_elems + 1, dtype=compiler_dtype) + seed_offset
-        u1_raw = indices * 0.6180339887498949 + 0.123456789
-        u1 = u1_raw - _ops.floor(u1_raw)
-        u2_raw = indices * 0.7548776662466927 + 0.567891234
-        u2 = u2_raw - _ops.floor(u2_raw)
+            base_seed = self.seed if self.seed is not None else 0
+            if prng_key is not None:
+                folded = Tensor.from_jax(_jax_random.fold_in(prng_key, base_seed))
+                k0, k1 = int(folded.flat_data[0]), int(folded.flat_data[1])
+                seed_offset = float(abs(k0 * 31 + k1) % 997)
+            else:
+                seed_offset = float(base_seed % 997)
+            indices = _ops.arange(1, total_elems + 1, dtype=compiler_dtype) + seed_offset
+            u1_raw = indices * 0.6180339887498949 + 0.123456789
+            u1 = u1_raw - _ops.floor(u1_raw)
+            u2_raw = indices * 0.7548776662466927 + 0.567891234
+            u2 = u2_raw - _ops.floor(u2_raw)
 
-        if method_lower == "orthogonal":
-            u1_safe = _ops.clip(u1, 1e-7, 1.0 - 1e-7)
-            z_norm = _ops.sqrt(-2.0 * _ops.log(u1_safe)) * _ops.cos(2.0 * math.pi * u2)
-            rows = max(1, dims[0]) if len(dims) >= 1 else 1
-            cols = max(1, total_elems // rows)
-            raw_vals = [float(z_norm[i]) for i in range(total_elems)]
-            transpose_mat = rows < cols
-            m_rows = cols if transpose_mat else rows
-            m_cols = rows if transpose_mat else cols
-            basis: list[list[float]] = []
-            for c_idx in range(m_cols):
-                vec = [raw_vals[c_idx * m_rows + r_idx] for r_idx in range(m_rows)]
-                for prev in basis:
-                    dot_val = sum(v * p for v, p in zip(vec, prev, strict=True))
-                    vec = [v - dot_val * p for v, p in zip(vec, prev, strict=True)]
-                norm_val = max(math.sqrt(sum(v * v for v in vec)), 1e-12)
-                vec = [v / norm_val for v in vec]
-                basis.append(vec)
-            ortho_flat: list[float] = [
-                (basis[r_idx][c_idx] if transpose_mat else basis[c_idx][r_idx]) * self.scale
-                for r_idx in range(rows)
-                for c_idx in range(cols)
-            ]
-            return _ops.reshape(_ops.asarray(ortho_flat, dtype=compiler_dtype), dims)
+            if method_lower == "orthogonal":
+                u1_safe = _ops.clip(u1, 1e-7, 1.0 - 1e-7)
+                z_norm = _ops.sqrt(-2.0 * _ops.log(u1_safe)) * _ops.cos(2.0 * math.pi * u2)
+                rows = max(1, dims[0]) if len(dims) >= 1 else 1
+                cols = max(1, total_elems // rows)
+                raw_vals = [float(z_norm[i]) for i in range(total_elems)]
+                transpose_mat = rows < cols
+                m_rows = cols if transpose_mat else rows
+                m_cols = rows if transpose_mat else cols
+                basis: list[list[float]] = []
+                for c_idx in range(m_cols):
+                    vec = [raw_vals[c_idx * m_rows + r_idx] for r_idx in range(m_rows)]
+                    for prev in basis:
+                        dot_val = sum(v * p for v, p in zip(vec, prev, strict=True))
+                        vec = [v - dot_val * p for v, p in zip(vec, prev, strict=True)]
+                    norm_val = max(math.sqrt(sum(v * v for v in vec)), 1e-12)
+                    vec = [v / norm_val for v in vec]
+                    basis.append(vec)
+                ortho_flat: list[float] = [
+                    (basis[r_idx][c_idx] if transpose_mat else basis[c_idx][r_idx]) * self.scale
+                    for r_idx in range(rows)
+                    for c_idx in range(cols)
+                ]
+                return _ops.reshape(_ops.asarray(ortho_flat, dtype=compiler_dtype), dims)
 
-        if method_lower in ("uniform", "glorot_uniform", "xavier_uniform", "kaiming_uniform"):
-            denom = (
-                (fan_in + fan_out)
-                if "glorot" in method_lower or "xavier" in method_lower
-                else (2.0 * fan_in)
-            )
-            limit = (
-                self.scale * math.sqrt(6.0 / max(1.0, denom))
-                if method_lower != "uniform"
-                else self.scale
-            )
-            flat = (2.0 * u1 - 1.0) * limit
-        elif method_lower in ("normal", "gaussian", "glorot_normal", "kaiming_normal"):
-            denom = (
-                (fan_in + fan_out)
-                if "glorot" in method_lower
-                else (fan_in if "kaiming" in method_lower else 2.0)
-            )
-            std = (
-                self.scale * math.sqrt(2.0 / max(1.0, denom))
-                if method_lower not in ("normal", "gaussian")
-                else self.scale
-            )
-            u1_safe = _ops.clip(u1, 1e-7, 1.0 - 1e-7)
-            z_norm = _ops.sqrt(-2.0 * _ops.log(u1_safe)) * _ops.cos(2.0 * math.pi * u2)
-            flat = z_norm * std
-        else:
-            limit = self.scale * math.sqrt(6.0 / max(1.0, fan_in + fan_out))
-            flat = (2.0 * u1 - 1.0) * limit
+            if method_lower in ("uniform", "glorot_uniform", "xavier_uniform", "kaiming_uniform"):
+                denom = (
+                    (fan_in + fan_out)
+                    if "glorot" in method_lower or "xavier" in method_lower
+                    else (2.0 * fan_in)
+                )
+                limit = (
+                    self.scale * math.sqrt(6.0 / max(1.0, denom))
+                    if method_lower != "uniform"
+                    else self.scale
+                )
+                flat = (2.0 * u1 - 1.0) * limit
+            elif method_lower in ("normal", "gaussian", "glorot_normal", "kaiming_normal"):
+                denom = (
+                    (fan_in + fan_out)
+                    if "glorot" in method_lower
+                    else (fan_in if "kaiming" in method_lower else 2.0)
+                )
+                std = (
+                    self.scale * math.sqrt(2.0 / max(1.0, denom))
+                    if method_lower not in ("normal", "gaussian")
+                    else self.scale
+                )
+                u1_safe = _ops.clip(u1, 1e-7, 1.0 - 1e-7)
+                z_norm = _ops.sqrt(-2.0 * _ops.log(u1_safe)) * _ops.cos(2.0 * math.pi * u2)
+                flat = z_norm * std
+            else:
+                limit = self.scale * math.sqrt(6.0 / max(1.0, fan_in + fan_out))
+                flat = (2.0 * u1 - 1.0) * limit
 
-        return _ops.reshape(flat, dims)
+            return _ops.reshape(flat, dims)
 
 
 class WeightSharding(BaseModel):

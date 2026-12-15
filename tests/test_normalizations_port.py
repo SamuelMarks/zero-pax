@@ -80,8 +80,9 @@ def test_batch_norm() -> None:
     mean_ref = np.mean(inputs, axis=(0, 1), keepdims=True)
     var_ref = np.var(inputs, axis=(0, 1), keepdims=True)
     np.testing.assert_allclose(out_train, (inputs - mean_ref) / np.sqrt(var_ref + 1e-3), atol=1e-5)
+    assert "moving_mean" not in bn.params
     np.testing.assert_allclose(
-        bn.params["moving_mean"](), 0.5 * np.mean(inputs, axis=(0, 1)), atol=1e-5
+        bn.non_trainable_buffers["moving_mean"](), 0.5 * np.mean(inputs, axis=(0, 1)), atol=1e-5
     )
 
     out_pad = bn(inputs, paddings=paddings)

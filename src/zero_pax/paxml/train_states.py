@@ -11,12 +11,34 @@ from zero_jax._types import PyTree as JaxPyTree
 from zero_jax._types import TupleMappableDataclassProtocol
 from zero_jax.numpy import ndarray as JaxArray
 from zero_optax import OptState
+from zero_optax._types import SerializedTensorLeaf, StateDictTree
 from zero_orbax.types import PyTree as OrbaxPyTree
 
+from zero_pax import _tensor_ops as _ops
 from zero_pax._algebra.identifiers import validate_non_negative_step
 from zero_pax._errors import raise_pax_boundary
 from zero_pax.praxis.trees import ensure_jax_array
 from zero_pax.types import Tensor
+
+
+def _coerce_state_dict_tree(val: OrbaxPyTree) -> StateDictTree:
+    """Narrow a deserialized `OrbaxPyTree` into a `zero_optax` `StateDictTree`.
+
+    Args:
+        val: Deserialized Orbax checkpoint node.
+
+    Returns:
+        Strictly-typed `StateDictTree` accepted by `zero_optax.opt_state_from_state_dict`.
+    """
+    if val is None or isinstance(val, (int, float, bool, str, SerializedTensorLeaf)):
+        return val
+    if isinstance(val, Mapping):
+        return {str(k): _coerce_state_dict_tree(v) for k, v in val.items()}
+    if isinstance(val, tuple):
+        return tuple(_coerce_state_dict_tree(item) for item in val)
+    if isinstance(val, list):
+        return [_coerce_state_dict_tree(item) for item in val]
+    return None
 
 
 def _coerce_jax_mapping(raw: JaxPyTree) -> dict[str, JaxArray]:
@@ -62,9 +84,13 @@ class TrainState:
             validate_non_negative_step(self.step, layer_name="TrainState", param_name="step")
         )
         zero_chex.assert_scalar_non_negative(self.step)
-        zero_chex.assert_tree_all_finite(self.mdl_vars)
-        if self.extra_state:
-            zero_chex.assert_tree_all_finite(self.extra_state)
+        is_traced = (not _ops.get_eager_mode()) or any(
+            _ops.is_traced_tensor(Tensor.from_jax(v)) for v in self.mdl_vars.values()
+        )
+        if not is_traced:
+            zero_chex.assert_tree_all_finite(self.mdl_vars)
+            if self.extra_state:
+                zero_chex.assert_tree_all_finite(self.extra_state)
 
     def to_pax_tensors(self) -> dict[str, Tensor]:
         """Convert `self.mdl_vars` into a dictionary of `zero_pax.Tensor` parameters.
@@ -151,13 +177,13 @@ class TrainState:
             Dictionary suitable for `zero_orbax.checkpoint.StandardCheckpointHandler`.
         """
         mdl_payload: dict[str, OrbaxPyTree] = {
-            k: v.tolist() for k, v in sorted(self.mdl_vars.items())
+            k: Tensor.from_jax(v).tolist() for k, v in sorted(self.mdl_vars.items())
         }
         mdl_dtypes: dict[str, OrbaxPyTree] = {
             k: str(v.dtype) for k, v in sorted(self.mdl_vars.items())
         }
         extra_payload: dict[str, OrbaxPyTree] = {
-            k: v.tolist() for k, v in sorted(self.extra_state.items())
+            k: Tensor.from_jax(v).tolist() for k, v in sorted(self.extra_state.items())
         }
         opt_payload = zero_optax.opt_state_to_state_dict(self.opt_states)
         return {
@@ -210,7 +236,10 @@ class TrainState:
 
         raw_opt = raw.get("opt_states")
         restored_opt: OptState = (
-            zero_optax.opt_state_from_state_dict(template.opt_states, raw_opt)
+            zero_optax.opt_state_from_state_dict(
+                template.opt_states,
+                _coerce_state_dict_tree(raw_opt),
+            )
             if raw_opt is not None
             else template.opt_states
         )

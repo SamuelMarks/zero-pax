@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import json
+import uuid
 from collections.abc import Callable, Mapping, Sequence
 from typing import TypeAlias, TypeVar
 
+import ml_switcheroo_compiler.transforms.autodiff as _compiler_ad_bootstrap
+import zero_optax as _optax_ad_bootstrap
 from ml_switcheroo_compiler import (
     FROZEN_TENSOR_ARCHIVE_CODEC,
     FROZEN_TENSOR_ARCHIVE_EQ,
@@ -14,6 +17,14 @@ from ml_switcheroo_compiler import (
 )
 from ml_switcheroo_compiler.core.shape import OpValue
 from ml_switcheroo_compiler.core.tensor import ensure_tensor
+from ml_switcheroo_compiler.transforms.autodiff_rules.common import (
+    UnconnectedGradients,
+    register_differentiable_op_witness,
+)
+from ml_switcheroo_compiler.transforms.autodiff_rules.vjp_registry import (
+    _VJP_REGISTRY,
+    VJPRuleCallable,
+)
 from ml_switcheroo_compiler.tree_util import (
     AuxData,
     PyTreeNodeTypeclass,
@@ -29,6 +40,7 @@ from ml_switcheroo_ir import (
     AcyclicAndSchemaPhase,
     AcyclicSchemaShardingPhase,
     AcyclicSortedPhase,
+    AttributeValue,
     Codec,
     CodecError,
     Eq,
@@ -37,6 +49,7 @@ from ml_switcheroo_ir import (
     GraphCycleDiagnosticError,
     Invalid,
     LogicalGraph,
+    LogicalNode,
     Monoid,
     NodeId,
     Ok,
@@ -48,6 +61,7 @@ from ml_switcheroo_ir import (
     ShardingValidationBatchError,
     freeze_graph,
     prove_acyclic_sorted,
+    resolve_canonical_op_domain,
     upgrade_to_schema_valid,
     upgrade_to_sharding_valid,
 )
@@ -189,6 +203,429 @@ def ensure_pax_pytree_registrations() -> PyTreeNodeTypeclass[BaseParameter]:
 BASE_PARAMETER_PYTREE_TYPECLASS: PyTreeNodeTypeclass[BaseParameter] = (
     ensure_pax_pytree_registrations()
 )
+
+
+def _as_concrete_int_shape(
+    raw_dims: Sequence[OpValue],
+) -> tuple[int, ...] | None:
+    """Extract a concrete integer shape tuple if every element of `raw_dims` is a plain `int`.
+
+    Args:
+        raw_dims: Candidate shape dimension sequence from `LogicalNode.shape_metadata` or `TensorSpec.shape`.
+
+    Returns:
+        Tuple of integers when all dimensions are concrete non-boolean ints, else `None`.
+    """
+    out: list[int] = []
+    for d in raw_dims:
+        if isinstance(d, int) and not isinstance(d, bool):
+            out.append(d)
+        else:
+            return None
+    return tuple(out)
+
+
+def _lookup_graph_node_shape(graph: LogicalGraph, node_id: str) -> tuple[int, ...] | None:
+    """Resolve concrete integer shape metadata for `node_id` from `graph.nodes` or `graph.input_specs`.
+
+    Args:
+        graph: Active `LogicalGraph` undergoing reverse-mode VJP construction.
+        node_id: Target primal or adjoint node identifier.
+
+    Returns:
+        Concrete integer shape tuple if available, else `None`.
+    """
+    node = graph.nodes.get(node_id)
+    if node is not None and isinstance(node.shape_metadata, tuple):
+        parsed = _as_concrete_int_shape(node.shape_metadata)
+        if parsed is not None:
+            return parsed
+    spec = graph.input_specs.get(node_id)
+    if spec is not None:
+        return _as_concrete_int_shape(spec.shape)
+    return None
+
+
+def _emit_pax_vjp_node(
+    graph: LogicalGraph,
+    op_type: str,
+    inputs: Sequence[str],
+    *,
+    attrs: Mapping[str, AttributeValue] | None = None,
+    shape_meta: tuple[int, ...] | None = None,
+    prefix: str = "pax_vjp",
+) -> str:
+    """Create and attach a canonically domained `LogicalNode` inside `graph` for reverse-mode autodiff.
+
+    Args:
+        graph: Target reverse-mode `LogicalGraph`.
+        op_type: Canonical IR/ONNX operator mnemonic.
+        inputs: Ordered input node IDs.
+        attrs: Optional operator attributes.
+        shape_meta: Optional output integer shape metadata.
+        prefix: Node identifier prefix.
+
+    Returns:
+        Newly minted node ID registered on `graph.nodes`.
+    """
+    resolved = resolve_canonical_op_domain(op_type)
+    domain = str(resolved.value[0]) if isinstance(resolved, Ok) else "ai.custom"
+    nid = f"{prefix}_{op_type.lower()}_{uuid.uuid4().hex[:6]}"
+    graph.nodes[nid] = LogicalNode(
+        id=nid,
+        op_type=op_type,
+        domain=domain,
+        inputs=list(inputs),
+        outputs=[nid],
+        attributes=dict(attrs) if attrs else {},
+        shape_metadata=shape_meta,
+    )
+    return nid
+
+
+def _unbroadcast_vjp_adjoint(
+    graph: LogicalGraph,
+    adj_id: str,
+    out_shape: tuple[int, ...] | None,
+    target_shape: tuple[int, ...] | None,
+) -> str:
+    """Reduce and reshape a broadcast adjoint `adj_id` from `out_shape` back to `target_shape`.
+
+    Args:
+        graph: Target reverse-mode `LogicalGraph`.
+        adj_id: Unreduced adjoint node identifier.
+        out_shape: Broadcast output shape tuple.
+        target_shape: Primal operand shape tuple.
+
+    Returns:
+        Reduced and reshaped adjoint node identifier.
+    """
+    if out_shape is None or target_shape is None or out_shape == target_shape:
+        return adj_id
+    lead = len(out_shape) - len(target_shape)
+    reduce_axes: list[int] = list(range(max(0, lead)))
+    for idx, t_dim in enumerate(target_shape):
+        out_ax = lead + idx
+        if out_ax >= 0 and t_dim == 1 and out_shape[out_ax] != 1:
+            reduce_axes.append(out_ax)
+    cur_id = adj_id
+    if reduce_axes:
+        reduced_dims: list[int] = []
+        red_set = set(reduce_axes)
+        for ax, dim in enumerate(out_shape):
+            if ax not in red_set:
+                reduced_dims.append(dim)
+        cur_id = _emit_pax_vjp_node(
+            graph,
+            "ReduceSum",
+            [cur_id],
+            attrs={"axes": reduce_axes, "keepdims": 0},
+            shape_meta=tuple(reduced_dims),
+        )
+    return _emit_pax_vjp_node(
+        graph,
+        "Reshape",
+        [cur_id],
+        attrs={"shape": list(target_shape)},
+        shape_meta=target_shape,
+    )
+
+
+def _pax_where_vjp(
+    graph: LogicalGraph,
+    node: LogicalNode,
+    cotangent: str,
+) -> tuple[str | UnconnectedGradients, ...]:
+    """Analytical reverse-mode VJP for 3-input `Where(condition, x, y)`.
+
+    Args:
+        graph: Target reverse-mode `LogicalGraph`.
+        node: Primal `Where` `LogicalNode`.
+        cotangent: Upstream cotangent node ID.
+
+    Returns:
+        3-tuple `(UnconnectedGradients.ZERO, grad_x, grad_y)`.
+    """
+    cond_id, x_id, y_id = node.inputs[0], node.inputs[1], node.inputs[2]
+    parsed_node_shape = (
+        _as_concrete_int_shape(node.shape_metadata)
+        if isinstance(node.shape_metadata, tuple)
+        else None
+    )
+    out_shape = (
+        parsed_node_shape
+        if parsed_node_shape is not None
+        else _lookup_graph_node_shape(graph, cotangent)
+    )
+    zero_id = _emit_pax_vjp_node(graph, "ZerosLike", [cotangent], shape_meta=out_shape)
+    raw_dx = _emit_pax_vjp_node(
+        graph,
+        "Where",
+        [cond_id, cotangent, zero_id],
+        shape_meta=out_shape,
+    )
+    raw_dy = _emit_pax_vjp_node(
+        graph,
+        "Where",
+        [cond_id, zero_id, cotangent],
+        shape_meta=out_shape,
+    )
+    dx = _unbroadcast_vjp_adjoint(graph, raw_dx, out_shape, _lookup_graph_node_shape(graph, x_id))
+    dy = _unbroadcast_vjp_adjoint(graph, raw_dy, out_shape, _lookup_graph_node_shape(graph, y_id))
+    return (UnconnectedGradients.ZERO, dx, dy)
+
+
+def _pax_concat_vjp(
+    graph: LogicalGraph,
+    node: LogicalNode,
+    cotangent: str,
+) -> tuple[str | UnconnectedGradients, ...]:
+    """Analytical reverse-mode VJP for N-ary `Concat` / `Concatenate` via per-operand `Slice`.
+
+    Args:
+        graph: Target reverse-mode `LogicalGraph`.
+        node: Primal `Concat` or `Concatenate` `LogicalNode`.
+        cotangent: Upstream cotangent node ID.
+
+    Returns:
+        Tuple of sliced cotangent node IDs matching `len(node.inputs)`.
+    """
+    attrs = node.attributes or {}
+    raw_ax = attrs.get("axis", 0)
+    ax_int = int(raw_ax) if isinstance(raw_ax, int) and not isinstance(raw_ax, bool) else 0
+    first_shape = _lookup_graph_node_shape(graph, node.inputs[0]) if node.inputs else None
+    rank = len(first_shape) if first_shape is not None else 1
+    norm_ax = ax_int + rank if ax_int < 0 else ax_int
+
+    offset = 0
+    adjoints: list[str | UnconnectedGradients] = []
+    for inp_id in node.inputs:
+        inp_shape = _lookup_graph_node_shape(graph, inp_id)
+        dim_len = inp_shape[norm_ax] if (inp_shape is not None and norm_ax < len(inp_shape)) else 1
+        sliced_id = _emit_pax_vjp_node(
+            graph,
+            "Slice",
+            [cotangent],
+            attrs={"starts": [offset], "ends": [offset + dim_len], "axes": [norm_ax]},
+            shape_meta=inp_shape,
+        )
+        adjoints.append(sliced_id)
+        offset += dim_len
+    return tuple(adjoints)
+
+
+def _pax_pad_vjp(
+    graph: LogicalGraph,
+    node: LogicalNode,
+    cotangent: str,
+) -> tuple[str | UnconnectedGradients, ...]:
+    """Analytical reverse-mode VJP for `Pad` by slicing away padded border regions.
+
+    Args:
+        graph: Target reverse-mode `LogicalGraph`.
+        node: Primal `Pad` `LogicalNode`.
+        cotangent: Upstream cotangent node ID.
+
+    Returns:
+        Tuple `(grad_input, ZERO, ...)` matching `len(node.inputs)`.
+    """
+    inp_id = node.inputs[0]
+    inp_shape = _lookup_graph_node_shape(graph, inp_id)
+    attrs = node.attributes or {}
+    raw_pw = attrs.get("pad_width")
+    starts: list[int] = []
+    ends: list[int] = []
+    axes: list[int] = []
+    if inp_shape is not None and isinstance(raw_pw, (list, tuple)):
+        for ax, dim_len in enumerate(inp_shape):
+            if ax < len(raw_pw):
+                pair = raw_pw[ax]
+                if isinstance(pair, (list, tuple)) and len(pair) == 2:
+                    b_pad = int(pair[0]) if isinstance(pair[0], int) else 0
+                    a_pad = int(pair[1]) if isinstance(pair[1], int) else 0
+                    if b_pad > 0 or a_pad > 0:
+                        starts.append(b_pad)
+                        ends.append(b_pad + dim_len)
+                        axes.append(ax)
+    grad_x = (
+        _emit_pax_vjp_node(
+            graph,
+            "Slice",
+            [cotangent],
+            attrs={"starts": starts, "ends": ends, "axes": axes},
+            shape_meta=inp_shape,
+        )
+        if axes
+        else cotangent
+    )
+    trailing = tuple(UnconnectedGradients.ZERO for _ in range(max(0, len(node.inputs) - 1)))
+    return (grad_x, *trailing)
+
+
+def _wrap_vjp_with_input_hydration(rule_fn: VJPRuleCallable) -> VJPRuleCallable:
+    """Wrap a `VJPRuleCallable` so `graph.input_specs` entries exist as `Input` nodes on backward graphs.
+
+    Args:
+        rule_fn: Underlying reverse-mode VJP rule callable.
+
+    Returns:
+        Wrapped `VJPRuleCallable` hydrating any missing `graph.input_specs` nodes prior to `rule_fn`.
+    """
+
+    def _hydrated_vjp(
+        graph: LogicalGraph,
+        node: LogicalNode,
+        cotangent: str,
+        /,
+    ) -> Sequence[str | UnconnectedGradients | None] | str:
+        """Hydrate missing `Input` nodes from `graph.input_specs` and delegate to `rule_fn`.
+
+        Args:
+            graph: Target backward `LogicalGraph`.
+            node: Primal `LogicalNode` being differentiated.
+            cotangent: Upstream cotangent node ID.
+
+        Returns:
+            Input adjoint sequence or node ID produced by `rule_fn`.
+        """
+        for inp_id, spec in graph.input_specs.items():
+            if inp_id not in graph.nodes:
+                graph.nodes[inp_id] = LogicalNode(
+                    id=inp_id,
+                    op_type="Input",
+                    domain="ai.custom",
+                    outputs=[inp_id],
+                    shape_metadata=spec.shape,
+                    dtype=spec.dtype,
+                )
+        return rule_fn(graph, node, cotangent)
+
+    return _hydrated_vjp
+
+
+_HYDRATED_VJP_MARKER: set[VJPRuleCallable] = set()
+
+
+def _pax_reduce_sum_vjp(
+    graph: LogicalGraph,
+    node: LogicalNode,
+    cotangent: str,
+) -> tuple[str | UnconnectedGradients, ...]:
+    """Analytical reverse-mode VJP for `ReduceSum` / `Sum` supporting scalar, single-axis, and multi-axis `axes`.
+
+    Args:
+        graph: Target reverse-mode `LogicalGraph`.
+        node: Primal `ReduceSum` or `Sum` `LogicalNode`.
+        cotangent: Upstream cotangent node ID.
+
+    Returns:
+        1-tuple `(grad_input,)` broadcasted to the primal operand shape.
+    """
+    inp_id = node.inputs[0]
+    inp_shape = _lookup_graph_node_shape(graph, inp_id)
+    attrs = node.attributes or {}
+    keepdims = bool(attrs.get("keepdims", 0))
+    raw_axes = attrs.get("axes", attrs.get("axis"))
+    cur_id = cotangent
+
+    if inp_shape is not None and len(inp_shape) > 0 and not keepdims:
+        ndim = len(inp_shape)
+        red_axes: list[int]
+        if raw_axes is None:
+            red_axes = list(range(ndim))
+        elif isinstance(raw_axes, int) and not isinstance(raw_axes, bool):
+            red_axes = [raw_axes + ndim if raw_axes < 0 else raw_axes]
+        elif isinstance(raw_axes, (list, tuple)):
+            red_axes = [
+                (a + ndim if a < 0 else a)
+                for a in raw_axes
+                if isinstance(a, int) and not isinstance(a, bool)
+            ]
+        else:
+            red_axes = []
+
+        if red_axes:
+            red_set = set(red_axes)
+            unsq_shape = tuple(1 if ax in red_set else inp_shape[ax] for ax in range(ndim))
+            cur_id = _emit_pax_vjp_node(
+                graph,
+                "Reshape",
+                [cur_id],
+                attrs={"shape": list(unsq_shape)},
+                shape_meta=unsq_shape,
+            )
+
+    zero_c = _emit_pax_vjp_node(
+        graph,
+        "Constant",
+        [],
+        attrs={"value": 0.0},
+        shape_meta=(),
+    )
+    zeros_inp = _emit_pax_vjp_node(
+        graph,
+        "Mul",
+        [inp_id, zero_c],
+        shape_meta=inp_shape,
+    )
+    grad_inp = _emit_pax_vjp_node(
+        graph,
+        "Add",
+        [zeros_inp, cur_id],
+        shape_meta=inp_shape,
+    )
+    return (grad_inp,)
+
+
+def _pax_piecewise_constant_vjp(
+    graph: LogicalGraph,
+    node: LogicalNode,
+    cotangent: str,
+) -> tuple[str | UnconnectedGradients, ...]:
+    """Return zero gradients for piecewise-constant operations (`ConstantOfShape`, comparisons, boolean masks).
+
+    Args:
+        graph: Target reverse-mode `LogicalGraph`.
+        node: Primal piecewise-constant `LogicalNode`.
+        cotangent: Upstream cotangent node ID.
+
+    Returns:
+        Tuple of `UnconnectedGradients.ZERO` entries matching `len(node.inputs)`.
+    """
+    _ = (graph, cotangent)
+    return tuple(UnconnectedGradients.ZERO for _ in node.inputs)
+
+
+def ensure_pax_vjp_registrations() -> tuple[str, ...]:
+    """Idempotently register analytical VJPs for `ReduceSum`, `Where`, `Concat`, `Concatenate`, `Pad`, and `ConstantOfShape`.
+
+    Returns:
+        Tuple of canonical op names ensured in the compiler VJP registry.
+    """
+    _ = (_compiler_ad_bootstrap, _optax_ad_bootstrap)
+    rules: tuple[tuple[str, VJPRuleCallable], ...] = (
+        ("ReduceSum", _pax_reduce_sum_vjp),
+        ("Sum", _pax_reduce_sum_vjp),
+        ("Where", _pax_where_vjp),
+        ("Concat", _pax_concat_vjp),
+        ("Concatenate", _pax_concat_vjp),
+        ("Pad", _pax_pad_vjp),
+        ("ConstantOfShape", _pax_piecewise_constant_vjp),
+    )
+    for op_name, rule_fn in rules:
+        _VJP_REGISTRY[op_name] = rule_fn
+        register_differentiable_op_witness(op_name, vjp_rule=rule_fn)
+
+    for reg_op, existing_fn in list(_VJP_REGISTRY.items()):
+        if existing_fn not in _HYDRATED_VJP_MARKER:
+            wrapped_fn = _wrap_vjp_with_input_hydration(existing_fn)
+            _HYDRATED_VJP_MARKER.add(wrapped_fn)
+            _VJP_REGISTRY[reg_op] = wrapped_fn
+            register_differentiable_op_witness(reg_op, vjp_rule=wrapped_fn)
+    return ("Where", "Concat", "Concatenate", "Pad")
+
+
+_REGISTERED_PAX_VJP_OPS: tuple[str, ...] = ensure_pax_vjp_registrations()
 
 
 def _encode_pax_param_map_json(params: Mapping[str, Tensor]) -> str:
@@ -520,6 +957,7 @@ __all__ = [
     "TensorEndoFn",
     "compile_verified_pax_graph",
     "ensure_pax_pytree_registrations",
+    "ensure_pax_vjp_registrations",
     "freeze_pax_graph",
     "optimize_proven_pax_graph",
     "params_to_frozen_archive",

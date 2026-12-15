@@ -71,8 +71,7 @@ class Embedding(BasePraxisLayer):
             )
 
         oob_mask = (ids_t < 0) | (ids_t >= v_sz)
-        valid_ids = _ops.where(oob_mask, 0, ids_t)
-        one_hot = (_ops.reshape(valid_ids, list(valid_ids.shape) + [1]) == _ops.arange(v_sz)) * 1.0
+        valid_ids = _ops.where(oob_mask, 0, ids_t).astype("int32")
 
         if style == "INDEX":
             lookup_tpl = self.array_lookup_tpl or self.array_lookup
@@ -80,16 +79,15 @@ class Embedding(BasePraxisLayer):
                 lookup_layer = self.get_sublayer(
                     "array_lookup", lookup_tpl, EinsumOp(equation="...v,vd->...d")
                 )
-                embs = (
-                    lookup_layer("...v,vd->...d", one_hot, w_t)
-                    if isinstance(lookup_layer, EinsumOp)
-                    else lookup_layer(valid_ids)
-                )
+                if isinstance(lookup_layer, EinsumOp):
+                    one_hot = _ops.one_hot(valid_ids, v_sz, dtype=w_t.dtype)
+                    embs = lookup_layer("...v,vd->...d", one_hot, w_t)
+                else:
+                    embs = lookup_layer(valid_ids)
             else:
-                flat_one_hot = _ops.reshape(one_hot, (-1, v_sz))
-                flat_embs = _ops.matmul(flat_one_hot, w_t)
-                embs = _ops.reshape(flat_embs, list(valid_ids.shape) + [d_sz])
+                embs = _ops.take(w_t, valid_ids, axis=0)
         else:
+            one_hot = _ops.one_hot(valid_ids, v_sz, dtype=w_t.dtype)
             einsum_layer = self.get_sublayer(
                 "einsum",
                 self.einsum_tpl or self.einsum,
@@ -624,23 +622,18 @@ class TrainablePositionalEmbedding(PositionalEmbedding):
             pos_raw = _ops.asarray(position)
             pos_t = _ops.expand_dims(pos_raw, 0) if pos_raw.ndim == 1 else pos_raw
 
-        clipped_pos = _ops.clip(pos_t, 0, max_len - 1)
-        one_hot = (
-            _ops.reshape(clipped_pos, list(clipped_pos.shape) + [1]) == _ops.arange(max_len)
-        ) * 1.0
+        clipped_pos = _ops.clip(pos_t, 0, max_len - 1).astype("int32")
         if self.lookup_style.upper() == "INDEX":
             if self.array_lookup_tpl is not None:
                 lookup_layer = self.get_sublayer(
                     "array_lookup", self.array_lookup_tpl, EinsumOp(equation="btv,vd->btd")
                 )
-                return (
-                    lookup_layer("btv,vd->btd", one_hot, w_t)
-                    if isinstance(lookup_layer, EinsumOp)
-                    else lookup_layer(clipped_pos)
-                )
-            flat_one_hot = _ops.reshape(one_hot, (-1, max_len))
-            flat_embs = _ops.matmul(flat_one_hot, w_t)
-            return _ops.reshape(flat_embs, list(clipped_pos.shape) + [d_emb])
+                if isinstance(lookup_layer, EinsumOp):
+                    one_hot = _ops.one_hot(clipped_pos, max_len, dtype=w_t.dtype)
+                    return lookup_layer("btv,vd->btd", one_hot, w_t)
+                return lookup_layer(clipped_pos)
+            return _ops.take(w_t, clipped_pos, axis=0)
+        one_hot = _ops.one_hot(clipped_pos, max_len, dtype=w_t.dtype)
         einsum_layer = self.get_sublayer(
             "einsum", self.einsum_tpl, EinsumOp(equation="btv,vd->btd")
         )

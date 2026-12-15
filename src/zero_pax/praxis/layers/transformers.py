@@ -155,8 +155,6 @@ class TransformerFeedForward(BasePraxisLayer):
         in_d = self.input_dims if self.input_dims > 0 else x.shape[-1]
         out_d = self.output_dims if self.output_dims > 0 else in_d
         hid_d = self.hidden_dims if self.hidden_dims > 0 else 4 * in_d
-        if self.internal_gshard_variance_scaling_fan_in_init:
-            self.register_parameter("gshard_fan_in_init", 1.0)
 
         if self.apply_padding_first and paddings is not None:
             pad_t = _ops.asarray(paddings)
@@ -431,7 +429,7 @@ class TransformerFeedForwardMoe(BasePraxisLayer):
             or self.expert_capacity_factor != 1.0
             or self.unadjusted_expert_capacity_factor != 2.0
         ):
-            self.register_parameter(
+            self.update_buffer(
                 "moe_routing_meta",
                 float(self.expert_capacity_factor * self.unadjusted_expert_capacity_factor),
             )
@@ -471,9 +469,7 @@ class TransformerFeedForwardMoe(BasePraxisLayer):
             and self.moe_load_balance_loss_weight > 0.0
         ):
             mean_gate = _ops.mean(gates)
-            self.register_parameter(
-                "aux_loss", mean_gate * float(self.moe_load_balance_loss_weight)
-            )
+            self.update_buffer("aux_loss", mean_gate * float(self.moe_load_balance_loss_weight))
 
         gfunc = self.gating_func.lower()
         if (gfunc == "top1" or self.second_expert_policy == "none") and n_exp > 1:
@@ -632,8 +628,6 @@ class Transformer(BasePraxisLayer):
             if (self.allow_at_least_one_headed_attention or raw_heads <= 0)
             else raw_heads
         )
-        if self.packed_input or self.allow_skip_cross_attention or self.dropout_tpl is not None:
-            self.register_parameter("transformer_meta", float(n_heads))
         h_dim = (
             self.dim_per_head
             if (self.dim_per_head is not None and self.dim_per_head > 0)
@@ -645,6 +639,7 @@ class Transformer(BasePraxisLayer):
             input_dim=d_model,
             num_heads=n_heads,
             dim_per_head=h_dim,
+            decode_cache=False,
             atten_dropout_prob=self.atten_dropout_prob
             if (self.atten_dropout_prob is not None and self.atten_dropout_prob > 0.0)
             else self.dropout_prob,
@@ -800,15 +795,6 @@ class StackedTransformer(BasePraxisLayer):
                 Dropout(keep_prob=max(0.0, 1.0 - self.input_dropout_prob)),
             )
             out = in_drop(out)
-        if (
-            not self.enable_while_loop
-            or self.packed_input
-            or self.fold_padding_with_segment_mask
-            or self.remat
-            or self.min_group_size is not None
-            or self.checkpoint_policy != "save_nothing"
-        ):
-            self.register_parameter("stack_meta", 1.0)
         n_layers = self.num_layers if self.num_layers > 0 else 1
         d_model = self.model_dims if self.model_dims > 0 else out.shape[-1]
         f_hid = self.hidden_dims if self.hidden_dims > 0 else 4 * d_model
@@ -955,7 +941,7 @@ class StackedTransformerRepeated(BasePraxisLayer):
             or self.repeat_optimizer_dims_mapping is not None
             or self.checkpoint_policy != "save_nothing"
         ):
-            self.register_parameter("repeat_stack_meta", float(iters))
+            self.update_buffer("repeat_stack_meta", float(iters))
         tpl = self.block if self.block is not None else self.sub_tpl
         scope_name = self.repeat_layer_name or self.sublayer_name or "repeat"
         blk = self.get_sublayer(
@@ -981,7 +967,7 @@ class StackedTransformerRepeated(BasePraxisLayer):
                 intermediates.append(_ops.expand_dims(out, axis=0))
         if intermediates:
             stacked_inter = _ops.concatenate(intermediates, axis=0)
-            self.register_parameter("intermediate_outputs", stacked_inter)
+            self.update_buffer("intermediate_outputs", stacked_inter)
             if self.return_intermediate_outputs:
                 return stacked_inter
         return out
@@ -1047,7 +1033,7 @@ class PipelinedTransformer(BasePraxisLayer):
             or not self.enable_async_circular_transfer
             or self.checkpoint_policy != "save_iteration_input"
         ):
-            self.register_parameter("pipeline_tr_meta", float(total))
+            self.update_buffer("pipeline_tr_meta", float(total))
 
         num_mb = (
             self.num_pipeline_microbatches
@@ -1207,10 +1193,6 @@ class TransformerLm(BasePraxisLayer):
 
         final_ln = self.get_sublayer("final_ln", self.final_ln_tpl, LayerNorm(dim=d_model))
         hidden = final_ln(hidden)
-        if self.packed_input or self.skip_aux_loss:
-            self.register_parameter("lm_packed_or_skip_aux", 1.0)
-        if self.record_activations_in_xent_output:
-            self.register_parameter("activations", hidden)
 
         if self.skip_compute_loss:
             return hidden
@@ -1293,7 +1275,7 @@ class TransformerEncoderDecoder(BasePraxisLayer):
         """
         enc_in = self._to_tensor(inputs)
         if self.packed_input:
-            self.register_parameter("enc_dec_packed", 1.0)
+            self.update_buffer("enc_dec_packed", 1.0)
         dec_in = enc_in if targets is None else self._to_tensor(targets)
 
         if self.encoder_embedding_tpl is not None:
@@ -1444,11 +1426,11 @@ class LanguageModel(BasePraxisLayer):
         )
         out = lm(inputs, paddings=paddings) if isinstance(lm, TransformerLm) else lm(inputs)
         if self.count_tokens:
-            self.register_parameter("num_tokens", float(_ops.asarray(inputs).size))
+            self.update_buffer("num_tokens", float(_ops.asarray(inputs).size))
         if self.return_predictions:
-            self.register_parameter("predictions", _ops.argmax(out, axis=-1))
+            self.update_buffer("predictions", _ops.argmax(out, axis=-1))
         if self.decoder_tpl is not None or self.apply_eval_sample_weights or self.report_strict_acc:
-            self.register_parameter("lm_eval_meta", 1.0)
+            self.update_buffer("lm_eval_meta", 1.0)
         return out
 
 
@@ -1536,7 +1518,7 @@ class LanguageModelDPO(BasePraxisLayer):
             tc = self.get_sublayer("token_counter", self.token_counter, Identity())
             tc(inputs)
         if self.apply_eval_sample_weights:
-            self.register_parameter("dpo_eval_weights", 1.0)
+            self.update_buffer("dpo_eval_weights", 1.0)
         chosen_out = policy_fn(inputs)
         if rejected_inputs is None:
             return chosen_out
@@ -1603,9 +1585,9 @@ class SequenceModel(BasePraxisLayer):
         )
         out = seq_mdl(inputs)
         if self.return_predictions:
-            self.register_parameter("predictions", _ops.argmax(out, axis=-1))
+            self.update_buffer("predictions", _ops.argmax(out, axis=-1))
         if self.decoder_tpl is not None or self.label_smoothing_prob is not None:
-            self.register_parameter("seq_model_meta", 1.0)
+            self.update_buffer("seq_model_meta", 1.0)
         return out
 
 
@@ -1658,7 +1640,7 @@ class BertModel(BasePraxisLayer):
             else:
                 x = aug(x)
         if self.label_smoothing_prob is not None or self.nsp_weight != 0.0:
-            self.register_parameter("bert_loss_meta", float(self.nsp_weight))
+            self.update_buffer("bert_loss_meta", float(self.nsp_weight))
 
         lm = self.get_sublayer(
             "lm",

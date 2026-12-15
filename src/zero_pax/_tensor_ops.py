@@ -1,11 +1,21 @@
-"""Pure-Python typed tensor operations and Tensor engine backed by ml_switcheroo_ir."""
+"""Typed tensor operations for zero_pax routed 100% through ml_switcheroo_compiler.ops."""
 
 from __future__ import annotations
 
-import itertools
-import math
 from collections.abc import Sequence
 
+import ml_switcheroo_compiler.ops as _cops
+from ml_switcheroo_compiler.core.dtype import DType as CompilerCoreDType
+from ml_switcheroo_compiler.core.tensor import Tensor as CompilerTensor
+from ml_switcheroo_compiler.core.tensor import TensorConfig as CompilerTensorConfig
+from ml_switcheroo_compiler.core.tensor import ensure_tensor
+from ml_switcheroo_compiler.ops.distributed_ops import broadcast_to as _compiler_broadcast_to
+from ml_switcheroo_compiler.ops.eager_evaluator import EagerEvaluator
+from ml_switcheroo_compiler.ops.nn.activations import one_hot as _compiler_one_hot
+from ml_switcheroo_compiler.ops.shape._pad_tile_padding import pad as _compiler_pad
+from ml_switcheroo_compiler.ops.shape.indexing import gather as _compiler_gather
+from ml_switcheroo_compiler.tracing import ProxyTensor
+from ml_switcheroo_compiler.tracing.builder import TracingNodeBuilder
 from ml_switcheroo_ir.types import DType
 
 from zero_pax._errors import (
@@ -24,21 +34,27 @@ from zero_pax._tensor_core import (
     ToListProtocol,
     TypedVariadicCallable,
     VariadicCallableProtocol,
-    _binary_elementwise,
     _broadcast_flat,
     _broadcast_shapes,
+    _cast_compiler_tensor,
     _compute_strides,
-    _float_max,
-    _float_min,
+    _emit_canonical_node,
+    _gather_axis,
     _int_sum,
+    _is_traced_call,
     _normalize_shape,
-    _record_ir_op,
+    _prepare_binary_operands,
+    _promote_dtypes,
     _shape_size,
-    _unary_elementwise,
+    _to_compiler_dtype,
+    _unsqueeze_single_axis,
+    _validate_broadcast_target,
     asarray,
+    eager_execution_scope,
     get_active_graph,
     get_eager_mode,
     inf,
+    is_traced_tensor,
     nan,
     pi,
     register_graph_input,
@@ -49,6 +65,7 @@ from zero_pax._tensor_core import (
     transpose,
 )
 from zero_pax._tensor_linalg import (
+    conv_general_dilated,
     dot,
     einsum,
     extract_patches_1d,
@@ -81,7 +98,7 @@ def array(x: TensorOrScalar, dtype: DType | str | None = None) -> Tensor:
 
 
 def zeros(shape: int | Sequence[int], dtype: DType | str | None = None) -> Tensor:
-    """Create a tensor filled with `0.0`.
+    """Create a tensor filled with `0.0` via `ml_switcheroo_compiler.ops.zeros`.
 
     Args:
         shape: Output tensor shape.
@@ -91,11 +108,15 @@ def zeros(shape: int | Sequence[int], dtype: DType | str | None = None) -> Tenso
         Zero-initialized `Tensor`.
     """
     norm_shape = _normalize_shape(shape)
-    return Tensor((0.0,) * _shape_size(norm_shape), norm_shape, dtype=resolve_dtype(dtype))
+    ir_dt = resolve_dtype(dtype) or DType.float32
+    if not _is_traced_call():
+        ct = ensure_tensor(_cops.zeros(shape=norm_shape, dtype=_to_compiler_dtype(ir_dt)))
+        return Tensor.from_compiler_tensor(ct, dtype=ir_dt)
+    return full(norm_shape, 0.0, dtype=ir_dt)
 
 
 def zeros_like(x: TensorOrScalar, dtype: DType | str | None = None) -> Tensor:
-    """Create a tensor of zeros with the same shape as `x`.
+    """Create a tensor of zeros with the same shape as `x` via `ml_switcheroo_compiler.ops.zeros_like`.
 
     Args:
         x: Reference tensor or array.
@@ -105,11 +126,15 @@ def zeros_like(x: TensorOrScalar, dtype: DType | str | None = None) -> Tensor:
         Zero-initialized `Tensor` matching `x.shape`.
     """
     t = asarray(x)
-    return zeros(t.shape, dtype=resolve_dtype(dtype) or t.dtype)
+    ir_dt = resolve_dtype(dtype) or t.dtype
+    if not _is_traced_call(t._compiler_tensor):
+        ct = ensure_tensor(_cops.zeros_like(t._compiler_tensor, dtype=_to_compiler_dtype(ir_dt)))
+        return Tensor.from_compiler_tensor(ct, dtype=ir_dt)
+    return full(t.shape, 0.0, dtype=ir_dt)
 
 
 def ones(shape: int | Sequence[int], dtype: DType | str | None = None) -> Tensor:
-    """Create a tensor filled with `1.0`.
+    """Create a tensor filled with `1.0` via `ml_switcheroo_compiler.ops.ones`.
 
     Args:
         shape: Output tensor shape.
@@ -119,11 +144,15 @@ def ones(shape: int | Sequence[int], dtype: DType | str | None = None) -> Tensor
         One-initialized `Tensor`.
     """
     norm_shape = _normalize_shape(shape)
-    return Tensor((1.0,) * _shape_size(norm_shape), norm_shape, dtype=resolve_dtype(dtype))
+    ir_dt = resolve_dtype(dtype) or DType.float32
+    if not _is_traced_call():
+        ct = ensure_tensor(_cops.ones(shape=norm_shape, dtype=_to_compiler_dtype(ir_dt)))
+        return Tensor.from_compiler_tensor(ct, dtype=ir_dt)
+    return full(norm_shape, 1.0, dtype=ir_dt)
 
 
 def ones_like(x: TensorOrScalar, dtype: DType | str | None = None) -> Tensor:
-    """Create a tensor of ones with the same shape as `x`.
+    """Create a tensor of ones with the same shape as `x` via `ml_switcheroo_compiler.ops.ones_like`.
 
     Args:
         x: Reference tensor or array.
@@ -133,7 +162,11 @@ def ones_like(x: TensorOrScalar, dtype: DType | str | None = None) -> Tensor:
         One-initialized `Tensor` matching `x.shape`.
     """
     t = asarray(x)
-    return ones(t.shape, dtype=resolve_dtype(dtype) or t.dtype)
+    ir_dt = resolve_dtype(dtype) or t.dtype
+    if not _is_traced_call(t._compiler_tensor):
+        ct = ensure_tensor(_cops.ones_like(t._compiler_tensor, dtype=_to_compiler_dtype(ir_dt)))
+        return Tensor.from_compiler_tensor(ct, dtype=ir_dt)
+    return full(t.shape, 1.0, dtype=ir_dt)
 
 
 def full(
@@ -141,7 +174,7 @@ def full(
     fill_value: float | int | Tensor,
     dtype: DType | str | None = None,
 ) -> Tensor:
-    """Create a tensor of `shape` filled with `fill_value`.
+    """Create a tensor of `shape` filled with `fill_value` via compiler `full` / canonical `ConstantOfShape`.
 
     Args:
         shape: Output tensor shape.
@@ -152,11 +185,38 @@ def full(
         Constant-filled `Tensor`.
     """
     norm_shape = _normalize_shape(shape)
-    return Tensor(
-        (float(fill_value),) * _shape_size(norm_shape),
-        norm_shape,
-        dtype=resolve_dtype(dtype),
+    ir_dt = resolve_dtype(dtype) or DType.float32
+    comp_dt = _to_compiler_dtype(ir_dt)
+    if not _is_traced_call():
+        ct = ensure_tensor(
+            _cops.full(
+                shape=norm_shape,
+                fill_value=float(fill_value),
+                dtype=comp_dt,
+            )
+        )
+        return Tensor.from_compiler_tensor(ct, dtype=ir_dt)
+    scalar_val: float | int | bool
+    if comp_dt == CompilerCoreDType.bool:
+        scalar_val = bool(float(fill_value) != 0.0)
+    elif "float" in comp_dt.value:
+        scalar_val = float(fill_value)
+    else:
+        scalar_val = int(float(fill_value))
+    shape_vec = list(norm_shape)
+    shape_id = TracingNodeBuilder.create_constant_node(shape_vec, (len(shape_vec),))
+    shape_proxy = CompilerTensor(
+        data=ProxyTensor(id=shape_id, shape=(len(shape_vec),), dtype="int64"),
+        config=CompilerTensorConfig(shape=(len(shape_vec),), dtype=CompilerCoreDType.int64),
     )
+    ct = _emit_canonical_node(
+        "ConstantOfShape",
+        [shape_proxy],
+        {"value": scalar_val},
+        norm_shape,
+        comp_dt,
+    )
+    return Tensor.from_compiler_tensor(ct, dtype=ir_dt)
 
 
 def arange(
@@ -165,7 +225,7 @@ def arange(
     step: float = 1.0,
     dtype: DType | str | None = None,
 ) -> Tensor:
-    """Return evenly spaced values within a given interval.
+    """Return evenly spaced values within `[start, stop)` via `ml_switcheroo_compiler.ops.arange`.
 
     Args:
         start: Start of interval (or `stop` when `stop` is `None`).
@@ -176,24 +236,40 @@ def arange(
     Returns:
         1D `Tensor` of evenly spaced values.
     """
-    if stop is None:
-        actual_start = 0.0
-        actual_stop = float(start)
-    else:
-        actual_start = float(start)
-        actual_stop = float(stop)
-    actual_step = float(step)
-    vals: list[float] = []
+    ir_dt = resolve_dtype(dtype) or DType.float32
+    comp_dt = _to_compiler_dtype(ir_dt)
+    if step == 0.0:
+        return zeros((0,), dtype=ir_dt)
+    actual_start = 0.0 if stop is None else float(start)
+    actual_stop = float(start) if stop is None else float(stop)
+    if not _is_traced_call():
+        ct = ensure_tensor(
+            _cops.arange(
+                start=actual_start,
+                stop=actual_stop,
+                step=float(step),
+                dtype=comp_dt,
+            )
+        )
+        return Tensor.from_compiler_tensor(ct, dtype=ir_dt)
+    vals_f: list[float] = []
     cur = actual_start
-    if actual_step > 0.0:
+    delta = float(step)
+    if delta > 0.0:
         while cur < actual_stop - 1e-12:
-            vals.append(cur)
-            cur += actual_step
-    elif actual_step < 0.0:
+            vals_f.append(cur)
+            cur += delta
+    else:
         while cur > actual_stop + 1e-12:
-            vals.append(cur)
-            cur += actual_step
-    return Tensor(vals, (len(vals),), dtype=resolve_dtype(dtype))
+            vals_f.append(cur)
+            cur += delta
+    payload: list[float] | list[int] = (
+        vals_f if "float" in comp_dt.value else [int(v) for v in vals_f]
+    )
+    out_shape = (len(payload),)
+    out_id = TracingNodeBuilder.create_constant_node(payload, out_shape)
+    proxy = ProxyTensor(id=out_id, shape=out_shape, dtype=comp_dt.value)
+    return Tensor.from_compiler_tensor(proxy, dtype=ir_dt)
 
 
 def eye(
@@ -201,7 +277,7 @@ def eye(
     m: int | None = None,
     dtype: DType | str | None = None,
 ) -> Tensor:
-    """Return a 2D tensor with ones on the diagonal and zeros elsewhere.
+    """Return a 2D diagonal identity tensor via `ml_switcheroo_compiler.ops.eye`.
 
     Args:
         n: Number of rows in the output.
@@ -211,13 +287,14 @@ def eye(
     Returns:
         Identity/diagonal 2D `Tensor` of shape `(n, m)`.
     """
+    ir_dt = resolve_dtype(dtype) or DType.float32
     cols = n if m is None else m
-    flat = [1.0 if r == c else 0.0 for r in range(n) for c in range(cols)]
-    return Tensor(flat, (n, cols), dtype=resolve_dtype(dtype))
+    ct = ensure_tensor(_cops.eye(n, cols, dtype=_to_compiler_dtype(ir_dt)))
+    return Tensor.from_compiler_tensor(ct, dtype=ir_dt)
 
 
 def broadcast_to(x: TensorOrScalar, shape: Sequence[int]) -> Tensor:
-    """Broadcast a tensor to a new shape.
+    """Broadcast a tensor to `shape` via `ml_switcheroo_compiler.ops.distributed_ops.broadcast_to`.
 
     Args:
         x: Input tensor or scalar.
@@ -228,12 +305,24 @@ def broadcast_to(x: TensorOrScalar, shape: Sequence[int]) -> Tensor:
     """
     t = asarray(x)
     target = tuple(int(d) for d in shape)
-    out = Tensor(_broadcast_flat(t, target), target, dtype=t.dtype)
-    return _record_ir_op("Expand", (t,), out, attributes={"shape": list(target)})
+    _validate_broadcast_target(t.shape, target)
+    if _shape_size(target) == 0:
+        return zeros(target, dtype=t.dtype)
+    if not _is_traced_call(t._compiler_tensor):
+        ct = ensure_tensor(_compiler_broadcast_to(t._compiler_tensor, target))
+        return Tensor.from_compiler_tensor(ct, dtype=t.dtype)
+    ct = _emit_canonical_node(
+        "BroadcastTo",
+        [t._compiler_tensor],
+        {"shape": list(target)},
+        target,
+        t._compiler_tensor.dtype,
+    )
+    return Tensor.from_compiler_tensor(ct, dtype=t.dtype)
 
 
 def expand_dims(x: TensorOrScalar, axis: int) -> Tensor:
-    """Expand the shape of a tensor by inserting a new axis of size 1.
+    """Expand the shape of a tensor by inserting a unit axis via `ml_switcheroo_compiler.ops.expand_dims`.
 
     Args:
         x: Input tensor.
@@ -245,13 +334,52 @@ def expand_dims(x: TensorOrScalar, axis: int) -> Tensor:
     t = asarray(x)
     new_ndim = t.ndim + 1
     norm_ax = axis + new_ndim if axis < 0 else axis
-    new_shape = t.shape[:norm_ax] + (1,) + t.shape[norm_ax:]
-    out = Tensor(t.flat_data, new_shape, dtype=t.dtype)
-    return _record_ir_op("Unsqueeze", (t,), out, attributes={"axes": [norm_ax]})
+    return _unsqueeze_single_axis(t, norm_ax)
+
+
+def squeeze(x: TensorOrScalar, axis: int | Sequence[int] | None = None) -> Tensor:
+    """Remove singleton dimensions from `x` via `EagerEvaluator` / canonical `Squeeze`.
+
+    Args:
+        x: Input tensor.
+        axis: Optional axis or sequence of axes to squeeze (`None` squeezes all size-1 axes).
+
+    Returns:
+        Squeezed `Tensor`.
+    """
+    t = asarray(x)
+    if axis is None:
+        norm_axes: list[int] = []
+        for idx, dim in enumerate(t.shape):
+            if dim == 1:
+                norm_axes.append(idx)
+    elif isinstance(axis, int):
+        norm_axes = [axis + t.ndim if axis < 0 else axis]
+    else:
+        norm_axes = sorted(int(a) + t.ndim if int(a) < 0 else int(a) for a in axis)
+    if not norm_axes:
+        return reshape(t, t.shape)
+    if not _is_traced_call(t._compiler_tensor):
+        ax_arg: int | tuple[int, ...] = norm_axes[0] if len(norm_axes) == 1 else tuple(norm_axes)
+        ct = ensure_tensor(EagerEvaluator.evaluate("Squeeze", t._compiler_tensor, axis=ax_arg))
+        return Tensor.from_compiler_tensor(ct, dtype=t.dtype)
+    drop = set(norm_axes)
+    out_dims: list[int] = []
+    for idx, dim in enumerate(t.shape):
+        if idx not in drop:
+            out_dims.append(dim)
+    ct = _emit_canonical_node(
+        "Squeeze",
+        [t._compiler_tensor],
+        {"axes": norm_axes},
+        tuple(out_dims),
+        t._compiler_tensor.dtype,
+    )
+    return Tensor.from_compiler_tensor(ct, dtype=t.dtype)
 
 
 def concatenate(tensors: Sequence[TensorOrScalar], axis: int = 0) -> Tensor:
-    """Join a sequence of tensors along an existing axis.
+    """Join a sequence of tensors along an existing axis via compiler `concatenate` / canonical `Concatenate`.
 
     Args:
         tensors: Non-empty sequence of tensors with matching shapes except along `axis`.
@@ -262,27 +390,29 @@ def concatenate(tensors: Sequence[TensorOrScalar], axis: int = 0) -> Tensor:
     """
     converted = [asarray(t) for t in tensors]
     first = converted[0]
-    ndim = first.ndim
-    norm_ax = axis + ndim if axis < 0 else axis
+    norm_ax = axis + first.ndim if axis < 0 else axis
+    cts = [t._compiler_tensor for t in converted]
+    if not _is_traced_call(*cts):
+        ct = ensure_tensor(_cops.concatenate(cts, axis=norm_ax))
+        return Tensor.from_compiler_tensor(ct, dtype=first.dtype)
     out_axis_dim = _int_sum(t.shape[norm_ax] for t in converted)
     out_shape = first.shape[:norm_ax] + (out_axis_dim,) + first.shape[norm_ax + 1 :]
-    outer_size = _shape_size(first.shape[:norm_ax])
-    inner_size = _shape_size(first.shape[norm_ax + 1 :])
-
-    out_flat: list[float] = []
-    for outer_idx in range(outer_size):
-        for t in converted:
-            chunk_len = t.shape[norm_ax] * inner_size
-            start = outer_idx * chunk_len
-            out_flat.extend(t.flat_data[start : start + chunk_len])
-    out = Tensor(out_flat, out_shape, dtype=first.dtype)
-    return _record_ir_op("Concat", converted, out, attributes={"axis": norm_ax})
+    ct = _emit_canonical_node(
+        "Concatenate",
+        cts,
+        {"axis": norm_ax},
+        out_shape,
+        first._compiler_tensor.dtype,
+    )
+    return Tensor.from_compiler_tensor(ct, dtype=first.dtype)
 
 
 def split(
-    x: TensorOrScalar, indices_or_sections: int | Sequence[int], axis: int = 0
+    x: TensorOrScalar,
+    indices_or_sections: int | Sequence[int],
+    axis: int = 0,
 ) -> list[Tensor]:
-    """Split a tensor into multiple sub-tensors along `axis`.
+    """Split a tensor along `axis` via `ml_switcheroo_compiler.ops.split` (unpacking multi-output tuples).
 
     Args:
         x: Tensor to be divided into sub-tensors.
@@ -293,8 +423,7 @@ def split(
         List of split `Tensor` objects.
     """
     t = asarray(x)
-    ndim = t.ndim
-    norm_ax = axis + ndim if axis < 0 else axis
+    norm_ax = axis + t.ndim if axis < 0 else axis
     axis_len = t.shape[norm_ax]
 
     if isinstance(indices_or_sections, int):
@@ -309,31 +438,12 @@ def split(
                     ),
                 )
             )
-        sec_size = axis_len // indices_or_sections
-        bounds = [i * sec_size for i in range(indices_or_sections + 1)]
+        split_arg: int | list[int] = indices_or_sections
     else:
-        split_pts = [int(idx) for idx in indices_or_sections]
-        bounds = [0, *split_pts, axis_len]
+        split_arg = [int(idx) for idx in indices_or_sections]
 
-    parts: list[Tensor] = []
-    for idx in range(len(bounds) - 1):
-        start_idx = bounds[idx]
-        end_idx = bounds[idx + 1]
-        slicer: tuple[SliceAtom, ...] = (
-            (slice(None),) * norm_ax
-            + (slice(start_idx, end_idx),)
-            + (slice(None),) * (ndim - norm_ax - 1)
-        )
-        part = t[slicer]
-        parts.append(
-            _record_ir_op(
-                "Split",
-                (t,),
-                part,
-                attributes={"axis": norm_ax, "index": idx},
-            )
-        )
-    return parts
+    raw_parts = _cops.split(t._compiler_tensor, split_arg, axis=norm_ax)
+    return [Tensor.from_compiler_tensor(ensure_tensor(part), dtype=t.dtype) for part in raw_parts]
 
 
 def pad(
@@ -342,7 +452,7 @@ def pad(
     mode: str = "constant",
     constant_values: float = 0.0,
 ) -> Tensor:
-    """Pad a tensor with constant or edge-replicated values.
+    """Pad a tensor via `ml_switcheroo_compiler.ops.shape._pad_tile_padding.pad`.
 
     Args:
         x: Input tensor to pad.
@@ -364,34 +474,22 @@ def pad(
         )
     t = asarray(x)
     pads = [(int(b), int(a)) for b, a in pad_width]
-    out_shape = tuple(t.shape[i] + pads[i][0] + pads[i][1] for i in range(t.ndim))
-    src_strides = _compute_strides(t.shape)
-    src_flat = t.flat_data
-    is_edge = norm_mode == "edge"
-    fill_val = float(constant_values)
-
-    out_flat: list[float] = []
-    for out_coords in itertools.product(*(range(d) for d in out_shape)):
-        in_bounds = True
-        flat_idx = 0
-        for ax, c in enumerate(out_coords):
-            src_c = c - pads[ax][0]
-            dim_len = t.shape[ax]
-            if is_edge:
-                clamped = 0 if src_c < 0 else (dim_len - 1 if src_c >= dim_len else src_c)
-                flat_idx += clamped * src_strides[ax]
-            else:
-                if src_c < 0 or src_c >= dim_len:
-                    in_bounds = False
-                    break
-                flat_idx += src_c * src_strides[ax]
-        out_flat.append(src_flat[flat_idx] if (is_edge or in_bounds) else fill_val)
-    out = Tensor(out_flat, out_shape, dtype=t.dtype)
-    return _record_ir_op("Pad", (t,), out, attributes={"mode": norm_mode})
+    if norm_mode == "constant":
+        ct = ensure_tensor(
+            _compiler_pad(
+                t._compiler_tensor,
+                pads,
+                mode="constant",
+                constant_values=float(constant_values),
+            )
+        )
+    else:
+        ct = ensure_tensor(_compiler_pad(t._compiler_tensor, pads, mode="edge"))
+    return Tensor.from_compiler_tensor(ct, dtype=t.dtype)
 
 
 def roll(x: TensorOrScalar, shift: int, axis: int = -1) -> Tensor:
-    """Roll tensor elements cyclically along a given axis.
+    """Roll tensor elements cyclically along `axis` via `ml_switcheroo_compiler.ops.roll`.
 
     Args:
         x: Input tensor.
@@ -402,37 +500,13 @@ def roll(x: TensorOrScalar, shift: int, axis: int = -1) -> Tensor:
         Rolled `Tensor`.
     """
     t = asarray(x)
-    ndim = t.ndim
-    norm_ax = axis + ndim if axis < 0 else axis
-    dim_len = t.shape[norm_ax]
-    if dim_len <= 1 or shift % dim_len == 0:
-        out_noop = Tensor(t.flat_data, t.shape, dtype=t.dtype)
-        return _record_ir_op(
-            "Roll",
-            (t,),
-            out_noop,
-            attributes={"shift": shift, "axis": norm_ax},
-        )
-    src_strides = _compute_strides(t.shape)
-    src_flat = t.flat_data
-    out_flat: list[float] = []
-    for out_coords in itertools.product(*(range(d) for d in t.shape)):
-        flat_idx = 0
-        for ax, c in enumerate(out_coords):
-            src_c = (c - shift) % dim_len if ax == norm_ax else c
-            flat_idx += src_c * src_strides[ax]
-        out_flat.append(src_flat[flat_idx])
-    out = Tensor(out_flat, t.shape, dtype=t.dtype)
-    return _record_ir_op(
-        "Roll",
-        (t,),
-        out,
-        attributes={"shift": shift, "axis": norm_ax},
-    )
+    norm_ax = axis + t.ndim if axis < 0 else axis
+    ct = ensure_tensor(_cops.roll(t._compiler_tensor, shift=int(shift), axis=norm_ax))
+    return Tensor.from_compiler_tensor(ct, dtype=t.dtype)
 
 
 def where(condition: TensorOrScalar, x: TensorOrScalar, y: TensorOrScalar) -> Tensor:
-    """Select elements from `x` or `y` depending on `condition`.
+    """Select elements from `x` or `y` depending on `condition` via canonical `Where`.
 
     Args:
         condition: Boolean or numeric mask tensor (`!= 0` selects `x`, `0` selects `y`).
@@ -443,20 +517,119 @@ def where(condition: TensorOrScalar, x: TensorOrScalar, y: TensorOrScalar) -> Te
         Selected `Tensor`.
     """
     tc = asarray(condition)
-    tx = asarray(x)
-    ty = asarray(y)
+    if (
+        isinstance(y, Tensor)
+        and y.dtype in (DType.int8, DType.int16, DType.int32, DType.int64)
+        and isinstance(x, int)
+        and not isinstance(x, bool)
+    ):
+        ty = asarray(y)
+        tx = asarray(x, dtype=ty.dtype)
+    elif (
+        isinstance(x, Tensor)
+        and x.dtype in (DType.int8, DType.int16, DType.int32, DType.int64)
+        and isinstance(y, int)
+        and not isinstance(y, bool)
+    ):
+        tx = asarray(x)
+        ty = asarray(y, dtype=tx.dtype)
+    else:
+        tx = asarray(x)
+        ty = asarray(y)
     shape_cx = _broadcast_shapes(tc.shape, tx.shape)
     target_shape = _broadcast_shapes(shape_cx, ty.shape)
-    flat_c = _broadcast_flat(tc, target_shape)
-    flat_x = _broadcast_flat(tx, target_shape)
-    flat_y = _broadcast_flat(ty, target_shape)
-    out_flat = [vx if vc != 0.0 else vy for vc, vx, vy in zip(flat_c, flat_x, flat_y, strict=True)]
-    out = Tensor(out_flat, target_shape, dtype=tx.dtype)
-    return _record_ir_op("Where", (tc, tx, ty), out)
+    out_dt = _promote_dtypes(tx.dtype, ty.dtype)
+    cond_bool = tc if tc.dtype == DType.bool else (tc != 0.0)
+    ct_x = _cast_compiler_tensor(tx._compiler_tensor, out_dt)
+    ct_y = _cast_compiler_tensor(ty._compiler_tensor, out_dt)
+    if not _is_traced_call(cond_bool._compiler_tensor, ct_x, ct_y):
+        ct = ensure_tensor(EagerEvaluator.evaluate("Where", cond_bool._compiler_tensor, ct_x, ct_y))
+    else:
+        ct = _emit_canonical_node(
+            "Where",
+            [cond_bool._compiler_tensor, ct_x, ct_y],
+            {},
+            target_shape,
+            _to_compiler_dtype(out_dt),
+        )
+    return Tensor.from_compiler_tensor(ct, dtype=out_dt)
+
+
+def take(x: TensorOrScalar, indices: TensorOrScalar, axis: int = 0) -> Tensor:
+    """Take slices from `x` along `axis` via `ml_switcheroo_compiler.ops.shape.indexing.take`.
+
+    Args:
+        x: Source tensor.
+        indices: Integer index tensor or sequence.
+        axis: Axis along which to gather elements.
+
+    Returns:
+        Gathered `Tensor`.
+    """
+    t = asarray(x)
+    norm_ax = axis + t.ndim if axis < 0 else axis
+    idx_t = asarray(indices, dtype=DType.int32)
+    return _gather_axis(t, idx_t, axis=norm_ax)
+
+
+def gather(x: TensorOrScalar, indices: TensorOrScalar, axis: int = 0) -> Tensor:
+    """Gather elements from `x` along `axis` via `ml_switcheroo_compiler.ops.shape.indexing.gather` / canonical `Gather`.
+
+    Args:
+        x: Source tensor.
+        indices: Integer index tensor.
+        axis: Axis along which to gather.
+
+    Returns:
+        Gathered `Tensor`.
+    """
+    t = asarray(x)
+    norm_ax = axis + t.ndim if axis < 0 else axis
+    idx_t = asarray(indices, dtype=DType.int32)
+    if _is_traced_call(t._compiler_tensor, idx_t._compiler_tensor):
+        traced_ct = _emit_canonical_node(
+            "GatherElements",
+            [t._compiler_tensor, idx_t._compiler_tensor],
+            {"axis": norm_ax},
+            idx_t.shape,
+            t._compiler_tensor.dtype,
+        )
+        return Tensor.from_compiler_tensor(traced_ct, dtype=t.dtype)
+    ct = ensure_tensor(_compiler_gather(t._compiler_tensor, norm_ax, idx_t._compiler_tensor))
+    return Tensor.from_compiler_tensor(ct, dtype=t.dtype)
+
+
+def one_hot(
+    indices: TensorOrScalar,
+    num_classes: int,
+    dtype: DType | str | None = DType.float32,
+) -> Tensor:
+    """Encode integer `indices` into one-hot vectors of width `num_classes` via compiler `one_hot` / canonical `Equal+Where`.
+
+    Args:
+        indices: Integer index tensor.
+        num_classes: Depth of the one-hot dimension.
+        dtype: Output data type (defaults to `DType.float32`).
+
+    Returns:
+        One-hot `Tensor` of shape `(*indices.shape, num_classes)`.
+    """
+    idx_t = asarray(indices, dtype=DType.int32)
+    ir_dt = resolve_dtype(dtype) or DType.float32
+    if not _is_traced_call(idx_t._compiler_tensor):
+        ct = ensure_tensor(_compiler_one_hot(idx_t._compiler_tensor, int(num_classes)))
+        return Tensor.from_compiler_tensor(ct).astype(ir_dt)
+    expanded = expand_dims(idx_t, axis=idx_t.ndim)
+    classes = arange(0, int(num_classes), 1, dtype=DType.int32)
+    return where(
+        expanded == classes,
+        full((), 1.0, dtype=ir_dt),
+        full((), 0.0, dtype=ir_dt),
+    )
 
 
 def abs(x: TensorOrScalar) -> Tensor:
-    """Compute the elementwise absolute value.
+    """Compute elementwise absolute value via `ml_switcheroo_compiler.ops.abs`.
 
     Args:
         x: Input tensor or scalar.
@@ -464,11 +637,12 @@ def abs(x: TensorOrScalar) -> Tensor:
     Returns:
         Absolute value `Tensor`.
     """
-    return _unary_elementwise(x, math.fabs, op_type="Abs")
+    t = asarray(x)
+    return Tensor.from_compiler_tensor(ensure_tensor(_cops.abs(t._compiler_tensor)), dtype=t.dtype)
 
 
 def exp(x: TensorOrScalar) -> Tensor:
-    """Compute the elementwise exponential.
+    """Compute elementwise exponential via `ml_switcheroo_compiler.ops.exp`.
 
     Args:
         x: Input tensor or scalar.
@@ -476,15 +650,12 @@ def exp(x: TensorOrScalar) -> Tensor:
     Returns:
         Exponential `Tensor`.
     """
-    return _unary_elementwise(
-        x,
-        lambda v: math.exp(_float_min(88.0, _float_max(-88.0, v))),
-        op_type="Exp",
-    )
+    t = asarray(x)
+    return Tensor.from_compiler_tensor(ensure_tensor(_cops.exp(t._compiler_tensor)), dtype=t.dtype)
 
 
 def log(x: TensorOrScalar) -> Tensor:
-    """Compute the elementwise natural logarithm.
+    """Compute elementwise natural logarithm via `ml_switcheroo_compiler.ops.log`.
 
     Args:
         x: Input tensor or scalar.
@@ -492,15 +663,12 @@ def log(x: TensorOrScalar) -> Tensor:
     Returns:
         Natural logarithm `Tensor`.
     """
-    return _unary_elementwise(
-        x,
-        lambda v: math.log(v) if v > 0.0 else -math.inf,
-        op_type="Log",
-    )
+    t = asarray(x)
+    return Tensor.from_compiler_tensor(ensure_tensor(_cops.log(t._compiler_tensor)), dtype=t.dtype)
 
 
 def log1p(x: TensorOrScalar) -> Tensor:
-    """Compute the elementwise natural logarithm of `1 + x`.
+    """Compute elementwise `log(1 + x)` via `ml_switcheroo_compiler.ops.log1p`.
 
     Args:
         x: Input tensor or scalar.
@@ -508,15 +676,15 @@ def log1p(x: TensorOrScalar) -> Tensor:
     Returns:
         Elementwise `log(1 + x)` `Tensor`.
     """
-    return _unary_elementwise(
-        x,
-        lambda v: math.log1p(v) if v > -1.0 else -math.inf,
-        op_type="Log1p",
+    t = asarray(x)
+    return Tensor.from_compiler_tensor(
+        ensure_tensor(_cops.log1p(t._compiler_tensor)),
+        dtype=t.dtype,
     )
 
 
 def sqrt(x: TensorOrScalar) -> Tensor:
-    """Compute the elementwise non-negative square root.
+    """Compute elementwise square root via `ml_switcheroo_compiler.ops.sqrt`.
 
     Args:
         x: Input tensor or scalar.
@@ -524,15 +692,28 @@ def sqrt(x: TensorOrScalar) -> Tensor:
     Returns:
         Square root `Tensor`.
     """
-    return _unary_elementwise(
-        x,
-        lambda v: math.sqrt(_float_max(0.0, v)),
-        op_type="Sqrt",
+    t = asarray(x)
+    return Tensor.from_compiler_tensor(ensure_tensor(_cops.sqrt(t._compiler_tensor)), dtype=t.dtype)
+
+
+def rsqrt(x: TensorOrScalar) -> Tensor:
+    """Compute elementwise reciprocal square root `1 / sqrt(x)` via `ml_switcheroo_compiler.ops.rsqrt`.
+
+    Args:
+        x: Input tensor or scalar.
+
+    Returns:
+        Reciprocal square root `Tensor`.
+    """
+    t = asarray(x)
+    return Tensor.from_compiler_tensor(
+        ensure_tensor(_cops.rsqrt(t._compiler_tensor)),
+        dtype=t.dtype,
     )
 
 
 def square(x: TensorOrScalar) -> Tensor:
-    """Compute the elementwise square `x * x`.
+    """Compute elementwise square `x * x` via `ml_switcheroo_compiler.ops.square`.
 
     Args:
         x: Input tensor or scalar.
@@ -540,11 +721,15 @@ def square(x: TensorOrScalar) -> Tensor:
     Returns:
         Squared `Tensor`.
     """
-    return _unary_elementwise(x, lambda v: v * v, op_type="Square")
+    t = asarray(x)
+    return Tensor.from_compiler_tensor(
+        ensure_tensor(_cops.square(t._compiler_tensor)),
+        dtype=t.dtype,
+    )
 
 
 def sin(x: TensorOrScalar) -> Tensor:
-    """Compute the elementwise trigonometric sine.
+    """Compute elementwise trigonometric sine via `ml_switcheroo_compiler.ops.sin`.
 
     Args:
         x: Input tensor in radians.
@@ -552,11 +737,12 @@ def sin(x: TensorOrScalar) -> Tensor:
     Returns:
         Sine `Tensor`.
     """
-    return _unary_elementwise(x, math.sin, op_type="Sin")
+    t = asarray(x)
+    return Tensor.from_compiler_tensor(ensure_tensor(_cops.sin(t._compiler_tensor)), dtype=t.dtype)
 
 
 def cos(x: TensorOrScalar) -> Tensor:
-    """Compute the elementwise trigonometric cosine.
+    """Compute elementwise trigonometric cosine via `ml_switcheroo_compiler.ops.cos`.
 
     Args:
         x: Input tensor in radians.
@@ -564,11 +750,12 @@ def cos(x: TensorOrScalar) -> Tensor:
     Returns:
         Cosine `Tensor`.
     """
-    return _unary_elementwise(x, math.cos, op_type="Cos")
+    t = asarray(x)
+    return Tensor.from_compiler_tensor(ensure_tensor(_cops.cos(t._compiler_tensor)), dtype=t.dtype)
 
 
 def tanh(x: TensorOrScalar) -> Tensor:
-    """Compute the elementwise hyperbolic tangent.
+    """Compute elementwise hyperbolic tangent via `ml_switcheroo_compiler.ops.tanh`.
 
     Args:
         x: Input tensor or scalar.
@@ -576,11 +763,12 @@ def tanh(x: TensorOrScalar) -> Tensor:
     Returns:
         Hyperbolic tangent `Tensor`.
     """
-    return _unary_elementwise(x, math.tanh, op_type="Tanh")
+    t = asarray(x)
+    return Tensor.from_compiler_tensor(ensure_tensor(_cops.tanh(t._compiler_tensor)), dtype=t.dtype)
 
 
 def erf(x: TensorOrScalar) -> Tensor:
-    """Compute the elementwise Gauss error function.
+    """Compute elementwise Gauss error function via `ml_switcheroo_compiler.ops.erf`.
 
     Args:
         x: Input tensor or scalar.
@@ -588,11 +776,12 @@ def erf(x: TensorOrScalar) -> Tensor:
     Returns:
         Error function `Tensor`.
     """
-    return _unary_elementwise(x, math.erf, op_type="Erf")
+    t = asarray(x)
+    return Tensor.from_compiler_tensor(ensure_tensor(_cops.erf(t._compiler_tensor)), dtype=t.dtype)
 
 
 def floor(x: TensorOrScalar) -> Tensor:
-    """Return the elementwise floor of the input.
+    """Return elementwise floor via `ml_switcheroo_compiler.ops.floor`.
 
     Args:
         x: Input tensor or scalar.
@@ -600,11 +789,15 @@ def floor(x: TensorOrScalar) -> Tensor:
     Returns:
         Floored `Tensor`.
     """
-    return _unary_elementwise(x, lambda v: float(math.floor(v)), op_type="Floor")
+    t = asarray(x)
+    return Tensor.from_compiler_tensor(
+        ensure_tensor(_cops.floor(t._compiler_tensor)),
+        dtype=t.dtype,
+    )
 
 
 def maximum(x: TensorOrScalar, y: TensorOrScalar) -> Tensor:
-    """Compute the elementwise maximum of two tensors.
+    """Compute elementwise maximum of two tensors via compiler `maximum` / canonical `Where(Greater)`.
 
     Args:
         x: First input tensor or scalar.
@@ -613,11 +806,16 @@ def maximum(x: TensorOrScalar, y: TensorOrScalar) -> Tensor:
     Returns:
         Elementwise maximum `Tensor`.
     """
-    return _binary_elementwise(x, y, _float_max, op_type="Max")
+    ct_a, ct_b, _, out_dt = _prepare_binary_operands(x, y)
+    if not _is_traced_call(ct_a, ct_b):
+        return Tensor.from_compiler_tensor(ensure_tensor(_cops.maximum(ct_a, ct_b)), dtype=out_dt)
+    ta = Tensor.from_compiler_tensor(ct_a, dtype=out_dt)
+    tb = Tensor.from_compiler_tensor(ct_b, dtype=out_dt)
+    return where(ta > tb, ta, tb)
 
 
 def minimum(x: TensorOrScalar, y: TensorOrScalar) -> Tensor:
-    """Compute the elementwise minimum of two tensors.
+    """Compute elementwise minimum of two tensors via compiler `minimum` / canonical `Where(Less)`.
 
     Args:
         x: First input tensor or scalar.
@@ -626,7 +824,12 @@ def minimum(x: TensorOrScalar, y: TensorOrScalar) -> Tensor:
     Returns:
         Elementwise minimum `Tensor`.
     """
-    return _binary_elementwise(x, y, _float_min, op_type="Min")
+    ct_a, ct_b, _, out_dt = _prepare_binary_operands(x, y)
+    if not _is_traced_call(ct_a, ct_b):
+        return Tensor.from_compiler_tensor(ensure_tensor(_cops.minimum(ct_a, ct_b)), dtype=out_dt)
+    ta = Tensor.from_compiler_tensor(ct_a, dtype=out_dt)
+    tb = Tensor.from_compiler_tensor(ct_b, dtype=out_dt)
+    return where(ta < tb, ta, tb)
 
 
 def clip(
@@ -634,7 +837,7 @@ def clip(
     a_min: float | TensorOrScalar,
     a_max: float | TensorOrScalar,
 ) -> Tensor:
-    """Clip (limit) the values in a tensor to `[a_min, a_max]`.
+    """Clip (limit) the values in a tensor to `[a_min, a_max]` via compiler `maximum` and `minimum`.
 
     Args:
         x: Input tensor to clip.
@@ -653,6 +856,7 @@ __all__ = [
     "IndexSpec",
     "NestedSequence",
     "Scalar",
+    "SliceAtom",
     "Tensor",
     "TensorOrScalar",
     "ToListProtocol",
@@ -670,9 +874,11 @@ __all__ = [
     "broadcast_to",
     "clip",
     "concatenate",
+    "conv_general_dilated",
     "cos",
     "cumsum",
     "dot",
+    "eager_execution_scope",
     "einsum",
     "erf",
     "exp",
@@ -682,9 +888,11 @@ __all__ = [
     "eye",
     "floor",
     "full",
+    "gather",
     "get_active_graph",
     "get_eager_mode",
     "inf",
+    "is_traced_tensor",
     "log",
     "log1p",
     "matmul",
@@ -694,6 +902,7 @@ __all__ = [
     "min",
     "minimum",
     "nan",
+    "one_hot",
     "ones",
     "ones_like",
     "pad",
@@ -703,12 +912,15 @@ __all__ = [
     "reshape",
     "resolve_dtype",
     "roll",
+    "rsqrt",
     "set_eager_mode",
     "sin",
     "split",
     "sqrt",
     "square",
+    "squeeze",
     "sum",
+    "take",
     "tanh",
     "transpose",
     "var",

@@ -110,7 +110,7 @@ class VectorQuantization(BasePraxisLayer):
         one_hot = (_ops.reshape(codes, (-1, 1)) == _ops.arange(cb.shape[0])) * 1.0
         cluster_counts = _ops.sum(one_hot, axis=0)
         ema_counts = self.decay * _ops.ones((cb.shape[0],)) + (1.0 - self.decay) * cluster_counts
-        self.register_parameter("ema_cluster_size", ema_counts)
+        self.update_buffer("ema_cluster_size", ema_counts)
         quantized_flat = _ops.einsum("nk,kd->nd", one_hot, cb)
         quantized = _ops.reshape(quantized_flat, z.shape)
         codes_reshaped = _ops.reshape(codes, z.shape[:-1])
@@ -211,7 +211,7 @@ class VectorQuantizer(BasePraxisLayer):
         )
         q, c, info = vq(z_in, codebook=cb)
         if self.EmptyCluster is not None or self.empty_cluster_threshold > 1:
-            self.register_parameter("empty_cluster_threshold", float(self.empty_cluster_threshold))
+            self.update_buffer("empty_cluster_threshold", float(self.empty_cluster_threshold))
         raw_loss = info["loss"]
         beta_val = self.beta if self.beta is not None else 0.25
         scaled_loss = raw_loss * (beta_val / 0.25)
@@ -344,7 +344,7 @@ class RandomVectorQuantizer(BasePraxisLayer):
                 init=cb_init,
             )
         if self.plot_codebook:
-            self.register_parameter("codebook_norm", _ops.mean(_ops.square(cb_t)))
+            self.update_buffer("codebook_norm", _ops.mean(_ops.square(cb_t)))
         default_vq = VectorQuantizer(
             latent_dim=proj_d,
             num_latent_classes=num_c,
@@ -451,7 +451,7 @@ class Ngrammer(BasePraxisLayer):
         )
         emb_d = self.ngram_emb_dim if (self.concat_ngrams and self.ngram_emb_dim > 0) else d_dim
         if self.weight_sharing:
-            self.register_parameter("weight_sharing_enabled", 1.0)
+            self.update_buffer("weight_sharing_enabled", 1.0)
         table = self.get_variable("ngram_table", (v_sz, emb_d), explicit=ngram_table)
 
         prev_ids = _ops.pad(ids[:, :-1], ((0, 0), (1, 0)), mode="constant", constant_values=0.0)
@@ -549,7 +549,7 @@ class VQNgrammer(Ngrammer):
         """
         x = self._to_tensor(inputs)
         if not self.causal_attention:
-            self.register_parameter("causal_attention_disabled", 1.0)
+            self.update_buffer("causal_attention_disabled", 1.0)
         resolved_ids: TensorOrScalar | None = input_ids
         if resolved_ids is None and (
             self.num_clusters > 1 or codebook is not None or self.vq_layer_tpl is not None
@@ -583,7 +583,7 @@ class VQNgrammer(Ngrammer):
                 )
             )
         ):
-            self.register_parameter("input_ids_to_cluster_ids", _ops.asarray(resolved_ids))
+            self.update_buffer("input_ids_to_cluster_ids", _ops.asarray(resolved_ids))
         if self.ngram_layer_tpl is not None:
             ngram_sub = self.get_sublayer(
                 "ngram",
@@ -718,7 +718,7 @@ class BregmanPCA(BasePraxisLayer):
             batch_mean = _ops.mean(_ops.reshape(x, (-1, d_dim)), axis=0)
             decay_factor = self.mean_beta if self.mean_beta > 0.0 else self.ema_decay
             updated_mu = decay_factor * mu_t + (1.0 - decay_factor) * batch_mean
-            self.register_parameter("running_mean", updated_mu)
+            self.update_buffer("running_mean", updated_mu)
 
         centered = x - mu_t if self.use_bias else x
         coeffs = _ops.einsum("...d,kd->...k", centered, comp_t)
@@ -744,7 +744,7 @@ class BregmanPCA(BasePraxisLayer):
                 vel = self.coefficients_beta * vel + eff_lr * grad_c
                 coeffs = coeffs - vel
         if self.learnable_Component and self.components_lr > 0.0 and components is not None:
-            self.register_parameter("components_momentum", float(self.components_beta))
+            self.update_buffer("components_momentum", float(self.components_beta))
         recon = _ops.einsum("...k,kd->...d", coeffs, comp_t)
         if self.use_bias:
             recon = recon + mu_t
@@ -806,15 +806,11 @@ class Dropout(BasePraxisLayer):
         if mask is not None:
             return (x * _ops.asarray(mask)) / self.keep_prob
         if self.dropout_at_eval:
-            if self.noise_shape is not None or self.noise_shape_broadcast_dims is not None:
-                if self.noise_shape is not None:
-                    m_shape = tuple(self.noise_shape)
-                else:
-                    assert self.noise_shape_broadcast_dims is not None
-                    b_dims = {
-                        ax + x.ndim if ax < 0 else ax for ax in self.noise_shape_broadcast_dims
-                    }
-                    m_shape = tuple(1 if i in b_dims else x.shape[i] for i in range(x.ndim))
+            if self.noise_shape is not None:
+                m_shape = tuple(self.noise_shape)
+            elif self.noise_shape_broadcast_dims is not None:
+                b_dims = {ax + x.ndim if ax < 0 else ax for ax in self.noise_shape_broadcast_dims}
+                m_shape = tuple(1 if i in b_dims else x.shape[i] for i in range(x.ndim))
             else:
                 m_shape = x.shape
             total_m = 1
@@ -1217,9 +1213,9 @@ class SpectrumAugmenter(BasePraxisLayer):
         x = self._to_tensor(inputs)
         if self.augment_at_eval and x.ndim >= 3:
             if self.unstack and self.stack_height > 1:
-                self.register_parameter("stack_height", float(self.stack_height))
+                self.update_buffer("stack_height", float(self.stack_height))
             if self.domain != "freq":
-                self.register_parameter("domain_mode", 1.0)
+                self.update_buffer("domain_mode", 1.0)
             t_len = x.shape[1]
             f_len = x.shape[2]
             fill_val = 1.0 if (self.use_noise or self.gaussian_noise) else 0.0
@@ -1361,7 +1357,7 @@ class Repeat(BasePraxisLayer):
             or self.optimizer_dims_mapping is not None
             or self.checkpoint_policy != "save_nothing"
         ):
-            self.register_parameter("repeat_meta", float(iters))
+            self.update_buffer("repeat_meta", float(iters))
         intermediates: list[Tensor] = []
         for _ in range(max(0, iters)):
             out = target_layer(out)
@@ -1369,7 +1365,7 @@ class Repeat(BasePraxisLayer):
                 intermediates.append(_ops.expand_dims(out, axis=0))
         if intermediates:
             stacked_inter = _ops.concatenate(intermediates, axis=0)
-            self.register_parameter("intermediate_outputs", stacked_inter)
+            self.update_buffer("intermediate_outputs", stacked_inter)
             if self.return_intermediate_outputs:
                 return stacked_inter
         return out
@@ -1444,7 +1440,7 @@ class LayerwiseShardablePipelined(BasePraxisLayer):
             or self.optimizer_dims_mapping is not None
             or self.checkpoint_policy != "save_iteration_input"
         ):
-            self.register_parameter("pipeline_meta", float(total_steps))
+            self.update_buffer("pipeline_meta", float(total_steps))
 
         num_mb = (
             self.num_microbatches
@@ -1475,7 +1471,7 @@ class LayerwiseShardablePipelined(BasePraxisLayer):
                 if self.collect_intermediate_outputs:
                     intermediates.append(_ops.expand_dims(out, axis=0))
         if intermediates:
-            self.register_parameter("intermediate_outputs", _ops.concatenate(intermediates, axis=0))
+            self.update_buffer("intermediate_outputs", _ops.concatenate(intermediates, axis=0))
         return out
 
 

@@ -131,13 +131,13 @@ class BatchNorm(BaseNormalization):
         feat_dim = self.dim if self.dim > 0 else x.shape[-1]
         gamma_t = self.get_variable("gamma", (feat_dim,), explicit=gamma, init=self.gamma_init)
         beta_t = self.get_variable("beta", (feat_dim,), explicit=beta, init=self.beta_init)
-        stored_mean = self.get_variable(
+        stored_mean = self.get_buffer(
             "moving_mean",
             (feat_dim,),
             explicit=moving_mean,
             init=WeightInit(method="zeros"),
         )
-        stored_var = self.get_variable(
+        stored_var = self.get_buffer(
             "moving_variance",
             (feat_dim,),
             explicit=moving_variance,
@@ -173,10 +173,10 @@ class BatchNorm(BaseNormalization):
                 )
             flat_mean = _ops.reshape(mean_t, (feat_dim,))
             flat_var = _ops.reshape(var_t, (feat_dim,))
-            self.register_parameter(
+            self.update_buffer(
                 "moving_mean", self.decay * stored_mean + (1.0 - self.decay) * flat_mean
             )
-            self.register_parameter(
+            self.update_buffer(
                 "moving_variance", self.decay * stored_var + (1.0 - self.decay) * flat_var
             )
 

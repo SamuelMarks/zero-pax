@@ -12,6 +12,7 @@ from ml_switcheroo_compiler.ops import array as compiler_array
 from zero_grain._types import ElementTree
 from zero_jax import numpy as jnp
 from zero_jax import random as jax_random
+from zero_orbax.types import PyTree as OrbaxPyTree
 
 from zero_pax import _tensor_ops
 from zero_pax._errors import (
@@ -573,7 +574,9 @@ def test_checkpoints_export_tasks_and_end_to_end_trainer(tmp_path: Path) -> None
     export_dir = tmp_path / "exported_pax"
     exp_mgr = export_pax_model(resumed_trainer.layer, state_7.mdl_vars, export_dir)
     assert (export_dir / "metadata.json").is_file() or export_dir.exists()
-    flat_wrong_shape_params = {k: v.reshape((-1,)).tolist() for k, v in state_7.mdl_vars.items()}
+    flat_wrong_shape_params: dict[str, OrbaxPyTree] = {
+        k: Tensor.from_jax(v.reshape((-1,))).tolist() for k, v in state_7.mdl_vars.items()
+    }
     raw_apply = exp_mgr.tf_module.apply_fn_map["__call__"]
     pred_from_lists = raw_apply(flat_wrong_shape_params, [[1.0, 0.0]])
     assert isinstance(pred_from_lists, list)

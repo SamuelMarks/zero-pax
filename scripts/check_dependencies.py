@@ -35,6 +35,7 @@ ALLOWED_TEST_ONLY_PACKAGES: frozenset[str] = frozenset(
         "interrogate",
         "ruff",
         "build",
+        "editables",
         "hatchling",
         "hatch_requirements_txt",
         "pre_commit",

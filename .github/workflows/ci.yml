@@ -37,7 +37,7 @@ jobs:
           "griffe @ git+https://github.com/SamuelMarks/griffe.git@rest"
         grep '^ml-ecosystem-snapshots' requirements-dev.txt | pip install --no-deps -r /dev/stdin
         pip install --no-deps -r requirements.txt
-        pip install --no-deps -e .
+        pip install --no-build-isolation --no-deps -e .
 
     - name: Check Code Formatting (Ruff)
       run: ruff format --check src scripts tests
@@ -106,6 +106,7 @@ jobs:
       uses: softprops/action-gh-release@v3
       with:
         files: dist/*-py3-none-any.whl
+        draft: false
         generate_release_notes: true
       env:
         GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

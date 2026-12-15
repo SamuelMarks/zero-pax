@@ -1,104 +1,86 @@
-"""Reduction, argmin/argmax, and cumulative scan operations for zero_pax with IR tracing."""
+"""Reduction, argmin/argmax, and cumulative scan operations routed via ml_switcheroo_compiler.ops."""
 
 from __future__ import annotations
 
-import itertools
-from collections.abc import Callable, Sequence
+from collections.abc import Sequence
 
+import ml_switcheroo_compiler.ops as _cops
+from ml_switcheroo_compiler.core.shape import OpValue
+from ml_switcheroo_compiler.core.tensor import ensure_tensor
 from ml_switcheroo_ir.types import DType
 
 from zero_pax._tensor_core import (
     Tensor,
     TensorOrScalar,
-    _compute_strides,
-    _float_max,
-    _float_min,
-    _float_sum,
-    _record_ir_op,
+    _emit_canonical_node,
+    _is_traced_call,
+    _shape_size,
+    _unsqueeze_single_axis,
     asarray,
+    reshape,
 )
 
 
-def _resolve_reduction_axes(ndim: int, axis: int | Sequence[int] | None) -> tuple[int, ...]:
-    """Normalize `axis` into a sorted tuple of non-negative axis indices in `[0, ndim)`.
+def _resolve_reduction_axes(
+    ndim: int,
+    axis: int | Sequence[int] | None,
+) -> tuple[int, ...] | None:
+    """Normalize `axis` into `None` (all axes) or a sorted tuple of non-negative axis indices.
 
     Args:
         ndim: Rank of the input tensor.
         axis: Optional integer axis or sequence of axes.
 
     Returns:
-        Sorted tuple of unique reduced axes.
+        `None` when reducing over all axes, or sorted tuple of unique reduced axes.
     """
     if axis is None:
-        return tuple(range(ndim))
+        return None
     if isinstance(axis, int):
         return (axis + ndim if axis < 0 else axis,)
     return tuple(sorted({ax + ndim if ax < 0 else ax for ax in axis}))
 
 
-def _reduce_axes(
-    x: TensorOrScalar,
-    axis: int | Sequence[int] | None,
-    keepdims: bool,
-    reducer: Callable[[Sequence[float]], float],
-    op_type: str = "Reduce",
-) -> Tensor:
-    """Apply `reducer` over the specified `axis` (or axes) of `x` and record an IR node.
+def _axis_arg_from_tuple(red_axes: tuple[int, ...] | None) -> int | tuple[int, ...] | None:
+    """Convert normalized reduction axes into the axis argument accepted by `ml_switcheroo_compiler.ops`.
 
     Args:
-        x: Input tensor or scalar.
-        axis: Axis or axes to reduce over (`None` reduces all axes).
-        keepdims: Whether reduced axes are retained with size `1`.
-        reducer: Function reducing a non-empty sequence of floats to a single float.
-        op_type: IR operation name recorded when non-eager tracing is active.
+        red_axes: `None` or non-empty tuple of normalized axes.
 
     Returns:
-        Reduced `Tensor`.
+        `None`, single `int`, or `tuple[int, ...]`.
     """
-    t = asarray(x)
-    red_axes = _resolve_reduction_axes(t.ndim, axis)
-    if not red_axes:
-        out_noop = Tensor(t.flat_data, t.shape, dtype=t.dtype)
-        return _record_ir_op(
-            op_type,
-            (t,),
-            out_noop,
-            attributes={"axes": [], "keepdims": keepdims},
-        )
+    if red_axes is None:
+        return None
+    return red_axes[0] if len(red_axes) == 1 else red_axes
 
-    kept_axes = [ax for ax in range(t.ndim) if ax not in red_axes]
-    out_shape_no_keep = tuple(t.shape[ax] for ax in kept_axes)
-    out_shape = (
-        tuple(1 if ax in red_axes else t.shape[ax] for ax in range(t.ndim))
-        if keepdims
-        else out_shape_no_keep
-    )
 
-    src_strides = _compute_strides(t.shape)
-    src_flat = t.flat_data
-    kept_ranges = [range(t.shape[ax]) for ax in kept_axes]
-    red_ranges = [range(t.shape[ax]) for ax in red_axes]
+def _compute_reduced_shape(
+    in_shape: tuple[int, ...],
+    red_axes: tuple[int, ...] | None,
+    keepdims: bool,
+) -> tuple[int, ...]:
+    """Compute the exact output shape after reducing `in_shape` over `red_axes`.
 
-    out_flat: list[float] = []
-    for kept_coord in itertools.product(*kept_ranges):
-        base_idx = 0
-        for ax, c in zip(kept_axes, kept_coord, strict=True):
-            base_idx += c * src_strides[ax]
-        bucket: list[float] = []
-        for red_coord in itertools.product(*red_ranges):
-            idx = base_idx
-            for ax, c in zip(red_axes, red_coord, strict=True):
-                idx += c * src_strides[ax]
-            bucket.append(src_flat[idx])
-        out_flat.append(reducer(bucket) if bucket else 0.0)
+    Args:
+        in_shape: Input tensor shape tuple.
+        red_axes: `None` (all axes) or normalized tuple of reduced axes.
+        keepdims: Whether reduced axes retain length 1.
 
-    out = Tensor(out_flat, out_shape, dtype=t.dtype)
-    return _record_ir_op(
-        op_type,
-        (t,),
-        out,
-        attributes={"axes": list(red_axes), "keepdims": keepdims},
-    )
+    Returns:
+        Reduced output shape tuple.
+    """
+    if red_axes is None:
+        return (1,) * len(in_shape) if keepdims else ()
+    red_set = set(red_axes)
+    out_dims: list[int] = []
+    for idx, dim in enumerate(in_shape):
+        if idx in red_set:
+            if keepdims:
+                out_dims.append(1)
+        else:
+            out_dims.append(dim)
+    return tuple(out_dims)
 
 
 def sum(
@@ -106,7 +88,7 @@ def sum(
     axis: int | Sequence[int] | None = None,
     keepdims: bool = False,
 ) -> Tensor:
-    """Sum of tensor elements over a given axis or axes.
+    """Sum tensor elements over `axis` via `ml_switcheroo_compiler.ops.sum` / canonical `ReduceSum`.
 
     Args:
         x: Input tensor.
@@ -116,7 +98,28 @@ def sum(
     Returns:
         Summed `Tensor`.
     """
-    return _reduce_axes(x, axis, keepdims, _float_sum, op_type="ReduceSum")
+    t = asarray(x)
+    red_axes = _resolve_reduction_axes(t.ndim, axis)
+    if red_axes is not None and len(red_axes) == 0:
+        return reshape(t, t.shape)
+    keep_bool = bool(keepdims)
+    if not _is_traced_call(t._compiler_tensor):
+        ct = ensure_tensor(
+            _cops.sum(t._compiler_tensor, axis=_axis_arg_from_tuple(red_axes), keepdims=keep_bool)
+        )
+        return Tensor.from_compiler_tensor(ct, dtype=t.dtype)
+    attrs: dict[str, OpValue] = {"keepdims": 1 if keep_bool else 0}
+    if red_axes is not None:
+        attrs["axes"] = list(red_axes)
+    out_shape = _compute_reduced_shape(t.shape, red_axes, keep_bool)
+    ct = _emit_canonical_node(
+        "ReduceSum",
+        [t._compiler_tensor],
+        attrs,
+        out_shape,
+        t._compiler_tensor.dtype,
+    )
+    return Tensor.from_compiler_tensor(ct, dtype=t.dtype)
 
 
 def mean(
@@ -124,7 +127,7 @@ def mean(
     axis: int | Sequence[int] | None = None,
     keepdims: bool = False,
 ) -> Tensor:
-    """Compute the arithmetic mean along the specified axis or axes.
+    """Compute arithmetic mean along `axis` via `ml_switcheroo_compiler.ops.mean` / canonical `ReduceSum / N`.
 
     Args:
         x: Input tensor.
@@ -134,13 +137,22 @@ def mean(
     Returns:
         Mean `Tensor`.
     """
-    return _reduce_axes(
-        x,
-        axis,
-        keepdims,
-        lambda vals: _float_sum(vals) / len(vals),
-        op_type="ReduceMean",
-    )
+    t = asarray(x)
+    red_axes = _resolve_reduction_axes(t.ndim, axis)
+    if red_axes is not None and len(red_axes) == 0:
+        return reshape(t, t.shape)
+    if not _is_traced_call(t._compiler_tensor):
+        ct = ensure_tensor(
+            _cops.mean(
+                t._compiler_tensor,
+                axis=_axis_arg_from_tuple(red_axes),
+                keepdims=bool(keepdims),
+            )
+        )
+        return Tensor.from_compiler_tensor(ct, dtype=t.dtype)
+    reduced_dims = t.shape if red_axes is None else tuple(t.shape[ax] for ax in red_axes)
+    count = float(_shape_size(reduced_dims)) if reduced_dims else 1.0
+    return sum(t, axis=axis, keepdims=keepdims) / count
 
 
 def var(
@@ -148,7 +160,7 @@ def var(
     axis: int | Sequence[int] | None = None,
     keepdims: bool = False,
 ) -> Tensor:
-    """Compute the variance along the specified axis or axes.
+    """Compute population variance along `axis` via differentiable compiler `mean` and `square` ops.
 
     Args:
         x: Input tensor.
@@ -158,50 +170,18 @@ def var(
     Returns:
         Variance `Tensor`.
     """
-
-    def _var_fn(vals: Sequence[float]) -> float:
-        """Compute population variance of `vals`.
-
-        Args:
-            vals: Sequence of float values.
-
-        Returns:
-            Variance value.
-        """
-        mu = _float_sum(vals) / len(vals)
-        return _float_sum((v - mu) ** 2 for v in vals) / len(vals)
-
-    return _reduce_axes(x, axis, keepdims, _var_fn, op_type="ReduceVariance")
-
-
-def _seq_max(vals: Sequence[float]) -> float:
-    """Return the largest element in `vals`.
-
-    Args:
-        vals: Non-empty sequence of floats.
-
-    Returns:
-        Maximum float value.
-    """
-    best = vals[0]
-    for v in vals[1:]:
-        best = _float_max(best, v)
-    return best
-
-
-def _seq_min(vals: Sequence[float]) -> float:
-    """Return the smallest element in `vals`.
-
-    Args:
-        vals: Non-empty sequence of floats.
-
-    Returns:
-        Minimum float value.
-    """
-    best = vals[0]
-    for v in vals[1:]:
-        best = _float_min(best, v)
-    return best
+    t = asarray(x)
+    mu = mean(t, axis=axis, keepdims=True)
+    diff = t - mu
+    sq = (
+        diff * diff
+        if _is_traced_call(diff._compiler_tensor)
+        else Tensor.from_compiler_tensor(
+            ensure_tensor(_cops.square(diff._compiler_tensor)),
+            dtype=t.dtype,
+        )
+    )
+    return mean(sq, axis=axis, keepdims=keepdims)
 
 
 def max(
@@ -209,7 +189,7 @@ def max(
     axis: int | Sequence[int] | None = None,
     keepdims: bool = False,
 ) -> Tensor:
-    """Return the maximum of a tensor or maximum along an axis.
+    """Return maximum along `axis` via `ml_switcheroo_compiler.ops.max` / canonical `ReduceMax`.
 
     Args:
         x: Input tensor.
@@ -219,7 +199,28 @@ def max(
     Returns:
         Maximum `Tensor`.
     """
-    return _reduce_axes(x, axis, keepdims, _seq_max, op_type="ReduceMax")
+    t = asarray(x)
+    red_axes = _resolve_reduction_axes(t.ndim, axis)
+    if red_axes is not None and len(red_axes) == 0:
+        return reshape(t, t.shape)
+    keep_bool = bool(keepdims)
+    if not _is_traced_call(t._compiler_tensor):
+        ct = ensure_tensor(
+            _cops.max(t._compiler_tensor, axis=_axis_arg_from_tuple(red_axes), keepdims=keep_bool)
+        )
+        return Tensor.from_compiler_tensor(ct, dtype=t.dtype)
+    attrs: dict[str, OpValue] = {"keepdims": 1 if keep_bool else 0}
+    if red_axes is not None:
+        attrs["axes"] = list(red_axes)
+    out_shape = _compute_reduced_shape(t.shape, red_axes, keep_bool)
+    ct = _emit_canonical_node(
+        "ReduceMax",
+        [t._compiler_tensor],
+        attrs,
+        out_shape,
+        t._compiler_tensor.dtype,
+    )
+    return Tensor.from_compiler_tensor(ct, dtype=t.dtype)
 
 
 def min(
@@ -227,7 +228,7 @@ def min(
     axis: int | Sequence[int] | None = None,
     keepdims: bool = False,
 ) -> Tensor:
-    """Return the minimum of a tensor or minimum along an axis.
+    """Return minimum along `axis` via `ml_switcheroo_compiler.ops.min` / canonical `ReduceMin`.
 
     Args:
         x: Input tensor.
@@ -237,7 +238,28 @@ def min(
     Returns:
         Minimum `Tensor`.
     """
-    return _reduce_axes(x, axis, keepdims, _seq_min, op_type="ReduceMin")
+    t = asarray(x)
+    red_axes = _resolve_reduction_axes(t.ndim, axis)
+    if red_axes is not None and len(red_axes) == 0:
+        return reshape(t, t.shape)
+    keep_bool = bool(keepdims)
+    if not _is_traced_call(t._compiler_tensor):
+        ct = ensure_tensor(
+            _cops.min(t._compiler_tensor, axis=_axis_arg_from_tuple(red_axes), keepdims=keep_bool)
+        )
+        return Tensor.from_compiler_tensor(ct, dtype=t.dtype)
+    attrs: dict[str, OpValue] = {"keepdims": 1 if keep_bool else 0}
+    if red_axes is not None:
+        attrs["axes"] = list(red_axes)
+    out_shape = _compute_reduced_shape(t.shape, red_axes, keep_bool)
+    ct = _emit_canonical_node(
+        "ReduceMin",
+        [t._compiler_tensor],
+        attrs,
+        out_shape,
+        t._compiler_tensor.dtype,
+    )
+    return Tensor.from_compiler_tensor(ct, dtype=t.dtype)
 
 
 def argmin(
@@ -245,7 +267,7 @@ def argmin(
     axis: int | None = None,
     keepdims: bool = False,
 ) -> Tensor:
-    """Return the indices of the minimum values along an axis.
+    """Return indices of minimum values along `axis` via `ml_switcheroo_compiler.ops.argmin`.
 
     Args:
         x: Input tensor.
@@ -257,46 +279,15 @@ def argmin(
     """
     t = asarray(x)
     if axis is None:
-        best_i = 0
-        best_v = t.flat_data[0]
-        for idx, v in enumerate(t.flat_data):
-            if v < best_v:
-                best_v = v
-                best_i = idx
-        out_shape = (1,) * t.ndim if keepdims else ()
-        out_flat = Tensor((float(best_i),), out_shape, dtype=DType.int32)
-        return _record_ir_op(
-            "ArgMin",
-            (t,),
-            out_flat,
-            attributes={"axis": None, "keepdims": keepdims},
-        )
-
-    def _argmin_fn(vals: Sequence[float]) -> float:
-        """Find index of minimum value in `vals`.
-
-        Args:
-            vals: Sequence of floats.
-
-        Returns:
-            Index of minimum value as float.
-        """
-        best_idx = 0
-        best_val = vals[0]
-        for i, v in enumerate(vals):
-            if v < best_val:
-                best_val = v
-                best_idx = i
-        return float(best_idx)
-
-    res = _reduce_axes(t, axis, keepdims, _argmin_fn, op_type="ArgMin")
-    out = Tensor(res.flat_data, res.shape, dtype=DType.int32)
-    return _record_ir_op(
-        "ArgMin",
-        (t,),
-        out,
-        attributes={"axis": axis, "keepdims": keepdims},
-    )
+        flat_t = reshape(t, (t.size,))
+        idx_ct = ensure_tensor(_cops.argmin(flat_t._compiler_tensor, axis=0))
+        res_t = Tensor.from_compiler_tensor(idx_ct).astype(DType.int32)
+        target_shape = (1,) * t.ndim if keepdims else ()
+        return reshape(res_t, target_shape)
+    norm_ax = axis + t.ndim if axis < 0 else axis
+    idx_ct = ensure_tensor(_cops.argmin(t._compiler_tensor, axis=norm_ax))
+    res_t = Tensor.from_compiler_tensor(idx_ct).astype(DType.int32)
+    return _unsqueeze_single_axis(res_t, norm_ax) if keepdims else res_t
 
 
 def argmax(
@@ -304,7 +295,7 @@ def argmax(
     axis: int | None = None,
     keepdims: bool = False,
 ) -> Tensor:
-    """Return the indices of the maximum values along an axis.
+    """Return indices of maximum values along `axis` via `ml_switcheroo_compiler.ops.argmax`.
 
     Args:
         x: Input tensor.
@@ -316,50 +307,19 @@ def argmax(
     """
     t = asarray(x)
     if axis is None:
-        best_i = 0
-        best_v = t.flat_data[0]
-        for idx, v in enumerate(t.flat_data):
-            if v > best_v:
-                best_v = v
-                best_i = idx
-        out_shape = (1,) * t.ndim if keepdims else ()
-        out_flat = Tensor((float(best_i),), out_shape, dtype=DType.int32)
-        return _record_ir_op(
-            "ArgMax",
-            (t,),
-            out_flat,
-            attributes={"axis": None, "keepdims": keepdims},
-        )
-
-    def _argmax_fn(vals: Sequence[float]) -> float:
-        """Find index of maximum value in `vals`.
-
-        Args:
-            vals: Sequence of floats.
-
-        Returns:
-            Index of maximum value as float.
-        """
-        best_idx = 0
-        best_val = vals[0]
-        for i, v in enumerate(vals):
-            if v > best_val:
-                best_val = v
-                best_idx = i
-        return float(best_idx)
-
-    res = _reduce_axes(t, axis, keepdims, _argmax_fn, op_type="ArgMax")
-    out = Tensor(res.flat_data, res.shape, dtype=DType.int32)
-    return _record_ir_op(
-        "ArgMax",
-        (t,),
-        out,
-        attributes={"axis": axis, "keepdims": keepdims},
-    )
+        flat_t = reshape(t, (t.size,))
+        idx_ct = ensure_tensor(_cops.argmax(flat_t._compiler_tensor, axis=0))
+        res_t = Tensor.from_compiler_tensor(idx_ct).astype(DType.int32)
+        target_shape = (1,) * t.ndim if keepdims else ()
+        return reshape(res_t, target_shape)
+    norm_ax = axis + t.ndim if axis < 0 else axis
+    idx_ct = ensure_tensor(_cops.argmax(t._compiler_tensor, axis=norm_ax))
+    res_t = Tensor.from_compiler_tensor(idx_ct).astype(DType.int32)
+    return _unsqueeze_single_axis(res_t, norm_ax) if keepdims else res_t
 
 
 def cumsum(x: TensorOrScalar, axis: int = 0) -> Tensor:
-    """Return the cumulative sum of the elements along a given axis.
+    """Return cumulative sum along `axis` via `ml_switcheroo_compiler.ops.cumsum`.
 
     Args:
         x: Input tensor.
@@ -369,23 +329,6 @@ def cumsum(x: TensorOrScalar, axis: int = 0) -> Tensor:
         Cumulative sum `Tensor`.
     """
     t = asarray(x)
-    ndim = t.ndim
-    norm_ax = axis + ndim if axis < 0 else axis
-    dim_len = t.shape[norm_ax]
-    src_strides = _compute_strides(t.shape)
-    ax_stride = src_strides[norm_ax]
-    other_axes = [ax for ax in range(ndim) if ax != norm_ax]
-    other_ranges = [range(t.shape[ax]) for ax in other_axes]
-
-    out_flat = list(t.flat_data)
-    for other_coord in itertools.product(*other_ranges):
-        base_idx = 0
-        for ax, c in zip(other_axes, other_coord, strict=True):
-            base_idx += c * src_strides[ax]
-        running = 0.0
-        for k in range(dim_len):
-            pos = base_idx + k * ax_stride
-            running += out_flat[pos]
-            out_flat[pos] = running
-    out = Tensor(out_flat, t.shape, dtype=t.dtype)
-    return _record_ir_op("CumSum", (t,), out, attributes={"axis": norm_ax})
+    norm_ax = axis + t.ndim if axis < 0 else axis
+    ct = ensure_tensor(_cops.cumsum(t._compiler_tensor, axis=norm_ax))
+    return Tensor.from_compiler_tensor(ct, dtype=t.dtype)

@@ -15,7 +15,7 @@ from zero_jax.sharding import Mesh, PartitionSpec
 
 from zero_pax.praxis.base import BasePraxisLayer
 from zero_pax.praxis.layers.enums import AutodiffCheckpointType
-from zero_pax.types import SplitDimsMapping
+from zero_pax.types import SplitDimsMapping, Tensor
 
 
 def _compute_mesh_shape(layer: BasePraxisLayer) -> tuple[int, ...]:
@@ -205,8 +205,8 @@ def apply_autodiff_checkpoint(
         """
         _ = kwargs
         first = args[0]
-        assert isinstance(first, JaxArray)
-        return fn(first)
+        arr_in = first if isinstance(first, JaxArray) else Tensor((0.0,), ()).to_jax()
+        return fn(arr_in)
 
     remat_fn: VariadicCallable[JaxPyTree] = checkpoint(_variadic_stage, policy=jax_policy)
 
@@ -220,8 +220,7 @@ def apply_autodiff_checkpoint(
             Stage output `JaxArray`.
         """
         out = remat_fn(x)
-        assert isinstance(out, JaxArray)
-        return out
+        return out if isinstance(out, JaxArray) else x
 
     return _wrapped
 

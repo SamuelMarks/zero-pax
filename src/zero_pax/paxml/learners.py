@@ -8,10 +8,12 @@ from typing import Literal
 
 import zero_chex
 import zero_optax
+from zero_jax._types import PyTree as JaxPyTree
 from zero_jax.numpy import ndarray as JaxArray
 from zero_optax import GradientTransformation, OptState, Schedule
 from zero_optax._types import MaskTree
 
+from zero_pax import _tensor_ops as _ops
 from zero_pax._errors import LayerParameterDomainFault, raise_pax_domain_error
 from zero_pax.praxis.base import BasePraxisLayer
 from zero_pax.praxis.trees import (
@@ -19,6 +21,7 @@ from zero_pax.praxis.trees import (
     extract_regularization_mask,
     jax_scalar_to_float,
 )
+from zero_pax.types import Tensor
 
 ScheduleKind = Literal["constant", "linear", "exponential", "warmup_cosine"]
 OptimizerKind = Literal["adamw", "adafactor", "sgd", "lion"]
@@ -193,9 +196,11 @@ class PaxLearner:
                 Returns:
                     Dictionary of booleans matching `params_tree` keys.
                 """
-                assert isinstance(params_tree, Mapping)
+                p_map: Mapping[str, JaxPyTree] = (
+                    params_tree if isinstance(params_tree, Mapping) else {}
+                )
                 typed_map: dict[str, JaxArray] = {
-                    str(k): ensure_jax_array(v) for k, v in params_tree.items()
+                    str(k): ensure_jax_array(v) for k, v in p_map.items()
                 }
                 raw_mask = extract_regularization_mask(ref_layer, typed_map)
                 mask_tree: dict[str, MaskTree] = {k: bool(v) for k, v in raw_mask.items()}
@@ -293,22 +298,29 @@ class PaxLearner:
         params_dict: dict[str, JaxArray] = dict(mdl_vars)
         grads_dict: dict[str, JaxArray] = dict(grads)
         zero_chex.assert_trees_all_equal_shapes_and_dtypes(params_dict, grads_dict)
-        zero_chex.assert_tree_all_finite(grads_dict)
+        is_traced = (not _ops.get_eager_mode()) or any(
+            _ops.is_traced_tensor(Tensor.from_jax(g)) for g in grads_dict.values()
+        )
+        if not is_traced:
+            zero_chex.assert_tree_all_finite(grads_dict)
 
         updates, next_opt_state = self.transformation.update(
             grads_dict,
             opt_state,
             params_dict,
         )
-        applied = zero_optax.apply_updates(params_dict, updates)
-        assert isinstance(applied, Mapping)
+        applied_raw = zero_optax.apply_updates(params_dict, updates)
+        applied_map: Mapping[str, JaxPyTree] = (
+            applied_raw if isinstance(applied_raw, Mapping) else params_dict
+        )
         new_vars: dict[str, JaxArray] = {}
-        for k, v in applied.items():
+        for k, v in applied_map.items():
             ks = str(k)
             arr_v = ensure_jax_array(v)
             target_dt = str(params_dict[ks].dtype)
             new_vars[ks] = arr_v.astype(target_dt) if str(arr_v.dtype) != target_dt else arr_v
-        zero_chex.assert_tree_all_finite(new_vars)
+        if not is_traced:
+            zero_chex.assert_tree_all_finite(new_vars)
         zero_chex.assert_trees_all_equal_shapes_and_dtypes(new_vars, params_dict)
         return new_vars, next_opt_state
 

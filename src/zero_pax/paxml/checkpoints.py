@@ -21,6 +21,7 @@ from zero_pax._errors import CheckpointLifecycleDomainFault, raise_pax_domain_er
 from zero_pax.paxml.train_states import TrainState
 from zero_pax.praxis.base import BasePraxisLayer
 from zero_pax.praxis.trees import ensure_jax_array, praxis_to_jax_callable
+from zero_pax.types import Tensor
 
 PaxMetadataScalar: TypeAlias = str | int | float | bool
 PaxMetadataDict: TypeAlias = dict[str, PaxMetadataScalar]
@@ -220,15 +221,18 @@ class PaxCheckpointManager:
             step=target_step,
             args=ocp.args.Composite(**restore_kwargs),
         )
-        assert isinstance(restored_bundle, Mapping)
-        raw_state = restored_bundle.get("state")
-        assert isinstance(raw_state, Mapping)
-        restored_state = TrainState.from_orbax_state_dict(raw_state, template_state)
+        bundle_map: Mapping[str, OrbaxPyTree] = (
+            restored_bundle if isinstance(restored_bundle, Mapping) else {}
+        )
+        raw_state = bundle_map.get("state")
+        state_map: Mapping[str, OrbaxPyTree] = raw_state if isinstance(raw_state, Mapping) else {}
+        restored_state = TrainState.from_orbax_state_dict(state_map, template_state)
 
-        raw_meta = restored_bundle.get("metadata")
-        assert isinstance(raw_meta, Mapping)
+        raw_meta = bundle_map.get("metadata")
+        meta_map: Mapping[str, OrbaxPyTree] = raw_meta if isinstance(raw_meta, Mapping) else {}
         clean_meta: PaxMetadataDict = {
-            str(k): v for k, v in raw_meta.items() if isinstance(v, (str, int, float, bool))
+            str(k): (v if isinstance(v, (str, int, float, bool)) else str(v))
+            for k, v in meta_map.items()
         }
 
         restored_iter: DataLoaderIterator[ElementTree] | None = data_iterator
@@ -259,7 +263,9 @@ def export_pax_model(
         Configured `zero_orbax.export.ExportManager` whose artifact has been persisted to `export_dir`.
     """
     forward_fn = praxis_to_jax_callable(layer)
-    params_payload: dict[str, OrbaxPyTree] = {str(k): v.tolist() for k, v in sorted(params.items())}
+    params_payload: dict[str, OrbaxPyTree] = {
+        str(k): Tensor.from_jax(v).tolist() for k, v in sorted(params.items())
+    }
     param_shapes: dict[str, tuple[int, ...]] = {str(k): v.shape for k, v in params.items()}
     param_dtypes: dict[str, str] = {str(k): str(v.dtype) for k, v in params.items()}
 
@@ -273,9 +279,11 @@ def export_pax_model(
         Returns:
             Inference output `JaxArray` (or nested list).
         """
-        assert isinstance(raw_params, Mapping)
+        params_map: Mapping[str, OrbaxPyTree] = (
+            raw_params if isinstance(raw_params, Mapping) else {}
+        )
         jax_params: dict[str, JaxArray] = {}
-        for k, v in raw_params.items():
+        for k, v in params_map.items():
             ks = str(k)
             arr = (
                 v
@@ -291,7 +299,7 @@ def export_pax_model(
             else ensure_jax_array(jnp.asarray(raw_inputs))
         )
         out_arr = forward_fn(jax_params, in_arr)
-        return out_arr.tolist()
+        return Tensor.from_jax(out_arr).tolist()
 
     jax_module = oexp.JaxModule(
         params=params_payload,

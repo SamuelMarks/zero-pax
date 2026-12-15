@@ -270,11 +270,11 @@ def test_ssm_and_gated_variants() -> None:
         state0=(np.zeros((2, 2), dtype=np.float32), np.zeros((2, 2), dtype=np.float32)),
     )
     assert c_zo.shape == (2, 2) and m_zo.shape == (2, 2)
-    assert "inputs_arity" in lstm_zo.params
+    assert "inputs_arity" in lstm_zo.non_trainable_buffers
 
     frnn_unroll = FRnn(unroll=2, hidden_size=3)
     assert frnn_unroll(np.ones((2, 3, 3), dtype=np.float32)).shape == (2, 3, 3)
-    assert "unroll_factor" in frnn_unroll.params
+    assert "unroll_factor" in frnn_unroll.non_trainable_buffers
 
     stack_drop = StackFrnn(num_input_nodes=3, num_output_nodes=3, num_layers=2, dropout_prob=0.2)
     assert stack_drop(np.ones((2, 3, 3), dtype=np.float32)).shape == (2, 3, 3)
@@ -297,4 +297,4 @@ def test_ssm_and_gated_variants() -> None:
         params_init=WeightInit(method="ones", scale=0.25),
     )
     assert ssmg_full(var_inputs).shape == (2, 4, 4)
-    assert "ssm_gated_meta" in ssmg_full.params
+    assert "ssm_gated_meta" in ssmg_full.non_trainable_buffers

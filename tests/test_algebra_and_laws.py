@@ -400,7 +400,9 @@ def test_dialect_contract_laws_and_error_branches() -> None:
 
     # Functionalize module and sample forward error branches
     samples = build_default_pax_dialect_samples()
-    sample_mod: PurePaxLayerModule = samples.sample_modules[0]
+    raw_first = samples.sample_modules[0]
+    assert isinstance(raw_first, PurePaxLayerModule)
+    sample_mod: PurePaxLayerModule = raw_first
     fn_res = functionalize_pax_module(sample_mod)
     assert isinstance(fn_res, Ok)
     fn_mod = fn_res.value

@@ -9,15 +9,15 @@ from zero_pax.praxis.base import BasePraxisLayer, LayerTpl
 from zero_pax.praxis.layers.activations import Identity
 from zero_pax.praxis.layers.convolutions import CausalDepthwiseConv1D
 from zero_pax.praxis.layers.linear_pooling import EinsumOp, PerDimScale
-from zero_pax.praxis.layers.normalizations import LayerNorm
+from zero_pax.praxis.layers.normalizations import LayerNorm, RmsNorm
 from zero_pax.praxis.layers.quantization_utils import Dropout
 from zero_pax.types import Tensor, TensorOrScalar, WeightInit
 
 
 def _apply_rotary_position_emb(
     inputs: Tensor,
-    min_timescale: int = 1,
-    max_timescale: int = 10000,
+    min_timescale: float = 1.0,
+    max_timescale: float = 10000.0,
 ) -> Tensor:
     """Apply Rotary Position Embeddings (RoPE) to a 4D query/key tensor `[B, T, N, H]`.
 
@@ -431,6 +431,7 @@ class DotProductAttention(BasePraxisLayer):
         post_b: TensorOrScalar | None = None,
         per_dim_scale: TensorOrScalar | None = None,
         *args: TensorOrScalar,
+        is_decoding: bool = False,
         **kwargs: TensorOrScalar,
     ) -> Tensor:
         """Compute multi-head dot-product attention over `query_vec`, `key_vec`, and `value_vec`.
@@ -450,6 +451,7 @@ class DotProductAttention(BasePraxisLayer):
             post_b: Optional output projection bias tensor.
             per_dim_scale: Optional per-dimension query scale vector of shape `[H]`.
             *args: Additional positional arguments.
+            is_decoding: Whether autoregressive KV decode cache updates are active (`False` default).
             **kwargs: Additional keyword arguments.
 
         Returns:
@@ -599,11 +601,11 @@ class DotProductAttention(BasePraxisLayer):
                 q = q.astype(self.fprop_dtype)
                 k = k.astype(self.fprop_dtype)
 
-        if self.decode_cache:
-            self.register_parameter(
+        if self.decode_cache and is_decoding:
+            self.update_buffer(
                 "key_state" if not self.consolidate_rope_key_state else "rope_key_state", k
             )
-            self.register_parameter("value_state", v)
+            self.update_buffer("value_state", v)
 
         if (
             self.internal_enable_query_scale
@@ -663,7 +665,7 @@ class DotProductAttention(BasePraxisLayer):
         if atten_mask is not None:
             norm_mask = _normalize_attention_mask(atten_mask)
             if self.attention_mask_summary:
-                self.register_parameter("atten_mask_summary", _ops.mean(norm_mask))
+                self.update_buffer("atten_mask_summary", _ops.mean(norm_mask))
             logits = logits + norm_mask
 
         max_logits = _ops.max(logits, axis=-1, keepdims=True)
@@ -925,6 +927,10 @@ class GroupedQueryAttention(BasePraxisLayer):
         use_bias: Whether projections include bias.
         atten_logit_cap: Optional tanh soft-cap threshold for attention logits.
         rope_min_max_timescales: Optional `(min_timescale, max_timescale)` tuple for RoPE.
+        qk_norm: Whether to apply RMSNorm QK-normalization across `q` and `k` heads.
+        ln_tpl: Optional QK-normalization layer template (defaults to `RmsNorm` when `qk_norm` is True).
+        use_rotary_position_emb: Whether to apply Rotary Position Embeddings (RoPE).
+        rope_theta: Optional base frequency (`max_timescale`) for RoPE (e.g. `10000.0` or `1000000.0`).
     """
 
     input_dim: int = 0
@@ -939,6 +945,10 @@ class GroupedQueryAttention(BasePraxisLayer):
     use_bias: bool = True
     atten_logit_cap: float = 0.0
     rope_min_max_timescales: tuple[int, int] | None = None
+    qk_norm: bool = False
+    ln_tpl: LayerTpl = None
+    use_rotary_position_emb: bool = False
+    rope_theta: float | None = None
 
     def __call__(
         self,
@@ -1043,10 +1053,24 @@ class GroupedQueryAttention(BasePraxisLayer):
                 k = k + bk_t
                 v = v + bv_t
 
+        if self.qk_norm or self.ln_tpl is not None:
+            q_norm = self.get_sublayer("q_norm", self.ln_tpl, RmsNorm(dim=h_dim))
+            k_norm = self.get_sublayer("k_norm", self.ln_tpl, RmsNorm(dim=h_dim))
+            q = q_norm(q)
+            k = k_norm(k)
+
         if self.rope_min_max_timescales is not None:
             min_ts, max_ts = self.rope_min_max_timescales
-            q = _apply_rotary_position_emb(q, min_timescale=min_ts, max_timescale=max_ts)
-            k = _apply_rotary_position_emb(k, min_timescale=min_ts, max_timescale=max_ts)
+            q = _apply_rotary_position_emb(
+                q, min_timescale=float(min_ts), max_timescale=float(max_ts)
+            )
+            k = _apply_rotary_position_emb(
+                k, min_timescale=float(min_ts), max_timescale=float(max_ts)
+            )
+        elif self.use_rotary_position_emb or self.rope_theta is not None:
+            eff_theta = float(self.rope_theta) if self.rope_theta is not None else 10000.0
+            q = _apply_rotary_position_emb(q, min_timescale=1.0, max_timescale=eff_theta)
+            k = _apply_rotary_position_emb(k, min_timescale=1.0, max_timescale=eff_theta)
 
         if n_heads != kv_heads:
             repeats = n_heads // kv_heads

@@ -309,8 +309,6 @@ class FeedForward(BasePraxisLayer):
 
         drop_layer = self.get_sublayer("dropout", self.dropout_tpl, Identity())
         out = drop_layer(out)
-        if self.checkpoint_str:
-            self.register_parameter("checkpoint_policy", 1.0)
 
         return out
 

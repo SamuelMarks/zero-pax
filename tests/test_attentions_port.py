@@ -434,11 +434,16 @@ def test_self_attention_with_norm_and_residual() -> None:
         decoding_maybe_shard_projections=True,
     )
     assert dpa_opts(x_d, atten_mask=np.zeros((1, 1, 2, 2), dtype=np.float32)).shape == (1, 2, 4)
-    assert "rope_key_state" in dpa_opts.params
-    assert "atten_mask_summary" in dpa_opts.params
+    assert "rope_key_state" not in dpa_opts.non_trainable_buffers
+    assert "rope_key_state" not in dpa_opts.params
+    assert "atten_mask_summary" in dpa_opts.non_trainable_buffers
+    assert dpa_opts(x_d, is_decoding=True).shape == (1, 2, 4)
+    assert "rope_key_state" in dpa_opts.non_trainable_buffers
+    assert "rope_key_state" not in dpa_opts.params
 
     dpa_no_cache = DotProductAttention(input_dim=4, num_heads=2, decode_cache=False)
-    assert dpa_no_cache(x_d).shape == (1, 2, 4)
+    assert dpa_no_cache(x_d, is_decoding=True).shape == (1, 2, 4)
+    assert "key_state" not in dpa_no_cache.non_trainable_buffers
     assert "key_state" not in dpa_no_cache.params
 
     dpa_ctx_xl_none = DotProductAttentionWithContextXL(

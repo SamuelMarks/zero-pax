@@ -1,6 +1,6 @@
 # Zero Framework API Shell
 
-> **Note:** This repository is an API-compatible pure-Python implementation of Google's [Pax](https://github.com/google/pax) and [Praxis](https://github.com/google/praxis) built on [ml-switcheroo-ir](https://github.com/SamuelMarks/ml-switcheroo-ir) (`v0.0.9`), [ml-switcheroo-compiler](https://github.com/SamuelMarks/ml-switcheroo-compiler) (`v0.0.4`), `pydantic`, and the pure-Python `zero-{jax,chex,optax,orbax,grain}` ecosystem, with zero runtime `numpy` or native C/C++ execution dependencies.
+> **Note:** This repository is an API-compatible pure-Python implementation of Google's [Pax](https://github.com/google/pax) and [Praxis](https://github.com/google/praxis) built on [ml-switcheroo-ir](https://github.com/SamuelMarks/ml-switcheroo-ir) (`v0.0.10`), [ml-switcheroo-compiler](https://github.com/SamuelMarks/ml-switcheroo-compiler) (`v0.0.5`), `pydantic`, and the pure-Python `zero-{jax,chex,optax,orbax,grain}` ecosystem, with zero runtime `numpy` or native C/C++ execution dependencies.
 
 # zero-pax
 

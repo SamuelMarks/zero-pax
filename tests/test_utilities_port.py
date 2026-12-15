@@ -365,7 +365,7 @@ def test_sequential_repeat_and_pipelined() -> None:
     vq_heads = VectorQuantization(num_clusters=2, num_heads=2, dim_per_head=2)
     q_h, c_h, _ = vq_heads(np.ones((1, 2, 4), dtype=np.float32))
     assert q_h.shape == (1, 2, 4) and c_h.shape == (1, 2)
-    assert "ema_cluster_size" in vq_heads.params
+    assert "ema_cluster_size" in vq_heads.non_trainable_buffers
 
     vqz_grp = VectorQuantizer(
         num_latent_classes=2,
@@ -389,7 +389,7 @@ def test_sequential_repeat_and_pipelined() -> None:
     )
     q_lr, _, _ = rvq_lr(np.ones((1, 2, 4), dtype=np.float32))
     assert q_lr.shape == (1, 2, 2)
-    assert "codebook_norm" in rvq_lr.params
+    assert "codebook_norm" in rvq_lr.non_trainable_buffers
 
     rvq_custom_q = RandomVectorQuantizer(
         projection_dim=4,
@@ -419,7 +419,7 @@ def test_sequential_repeat_and_pipelined() -> None:
         ngram_layer_tpl=Ngrammer(ngram_vocab_size=8),
     )
     assert vq_ng_full(np.ones((1, 3, 4), dtype=np.float32)).shape == (1, 3, 4)
-    assert "input_ids_to_cluster_ids" in vq_ng_full.params
+    assert "input_ids_to_cluster_ids" in vq_ng_full.non_trainable_buffers
     vq_ng_id = VQNgrammer(num_clusters=2, vq_layer_tpl=Identity(), ngram_layer_tpl=Identity())
     assert vq_ng_id(np.ones((1, 3, 4), dtype=np.float32)).shape == (1, 3, 4)
 
@@ -440,7 +440,10 @@ def test_sequential_repeat_and_pipelined() -> None:
     comp_init = np.array([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0]], dtype=np.float32)
     recon_it, info_it = pca_iter(x_pca, components=comp_init)
     assert recon_it.shape == (2, 4) and float(info_it["loss"]) >= 0.0
-    assert "running_mean" in pca_iter.params and "components_momentum" in pca_iter.params
+    assert (
+        "running_mean" in pca_iter.non_trainable_buffers
+        and "components_momentum" in pca_iter.non_trainable_buffers
+    )
 
     drop_bcast = Dropout(
         keep_prob=0.5,
@@ -499,4 +502,4 @@ def test_sequential_repeat_and_pipelined() -> None:
         collect_intermediate_outputs=True,
     )
     assert pipe_inter(np.ones((2, 2), dtype=np.float32)).shape == (2, 2)
-    assert "intermediate_outputs" in pipe_inter.params
+    assert "intermediate_outputs" in pipe_inter.non_trainable_buffers

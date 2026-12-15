@@ -1,9 +1,10 @@
-"""ml-switcheroo-compiler v0.0.4 FrontendDialectContract, CheckedIso, and Codec witnesses for zero-pax."""
+"""ml-switcheroo-compiler v0.0.5 FrontendDialectContract, zero-copy CheckedIso, and BasePraxisLayer functionalization."""
 
 from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+from typing import TypeAlias
 
 from ml_switcheroo_compiler.contracts import (
     CheckedIso,
@@ -31,6 +32,7 @@ from ml_switcheroo_compiler.core.tensor import ensure_tensor
 from ml_switcheroo_compiler.ops import add as _compiler_add
 from ml_switcheroo_compiler.ops import array as _compiler_array
 from ml_switcheroo_compiler.ops import matmul as _compiler_matmul
+from ml_switcheroo_compiler.ops import split as _compiler_split
 from ml_switcheroo_compiler.ops.random_stateless import (
     stateless_split as _stateless_split,
 )
@@ -49,6 +51,10 @@ from zero_jax._algebra.dialect import ZERO_JAX_TENSOR_ISO
 from zero_jax.numpy import ndarray as JaxArray
 
 from zero_pax._tensor_core import Tensor
+from zero_pax._tensor_core import reshape as _pax_reshape
+from zero_pax.praxis.base import BasePraxisLayer, capture_functional_buffer_updates
+from zero_pax.praxis.layers.linear_pooling import MLPBlock
+from zero_pax.types import BaseParameter, WeightInit
 
 _CANONICAL_PAX_DTYPE_MAP: dict[str, CompilerDType] = {
     "float64": CompilerDType.float64,
@@ -72,18 +78,21 @@ class PurePaxLayerModule:
     """Pure functional PyTree module representation witnessing `StateParadigm.PURE_PYTREE`.
 
     Attributes:
-        params: Immutable mapping of trainable Praxis parameter tensors.
-        buffers: Immutable mapping of non-trainable Praxis state buffers (e.g. moving averages).
+        params: Arbitrary nested `TensorTree` of trainable Praxis parameter tensors.
+        buffers: Arbitrary nested `TensorTree` of non-trainable Praxis state buffers.
         forward_fn: Pure forward transition function `(params, buffers, inputs) -> Result[..., (out, new_buffers)]`.
     """
 
-    params: dict[str, CompilerTensor]
-    buffers: dict[str, CompilerTensor]
+    params: TensorTree
+    buffers: TensorTree
     forward_fn: PureForwardFn
 
 
+PaxModuleLike: TypeAlias = PurePaxLayerModule | BasePraxisLayer
+
+
 def jax_array_to_compiler_tensor(arr: JaxArray) -> CompilerTensor:
-    """Convert a `zero_jax.numpy.ndarray` (`JaxArray`) to a `ml_switcheroo_compiler.Tensor`.
+    """Convert a `zero_jax.numpy.ndarray` (`JaxArray`) to a `ml_switcheroo_compiler.Tensor` with zero copies.
 
     Args:
         arr: Source `zero_jax` array instance.
@@ -91,21 +100,19 @@ def jax_array_to_compiler_tensor(arr: JaxArray) -> CompilerTensor:
     Returns:
         Underlying compiler `Tensor` preserving any active `ProxyTensor` tracing handle.
     """
-    iso_res = ZERO_JAX_TENSOR_ISO.to_target(arr)
-    assert isinstance(iso_res, Ok)
-    return iso_res.value
+    return ensure_tensor(arr._tensor)
 
 
 def _pax_tensor_to_compiler_tensor(
     tensor: Tensor,
 ) -> Result[CompilerDomainError, CompilerTensor]:
-    """Lift a `zero_pax.Tensor` into a canonical `ml_switcheroo_compiler.Tensor`.
+    """Unwrap `zero_pax.Tensor._compiler_tensor` in O(1) with zero `.tolist()` copies.
 
     Args:
         tensor: Frontend `zero_pax.Tensor` instance.
 
     Returns:
-        `Ok(CompilerTensor)` or `Err(InvariantViolationFault)` for unsupported dtypes.
+        `Ok(CompilerTensor)` preserving any `ProxyTensor` handle, or `Err(InvariantViolationFault)`.
     """
     dt_val = tensor.dtype.value
     if dt_val not in _CANONICAL_PAX_DTYPE_MAP:
@@ -116,19 +123,19 @@ def _pax_tensor_to_compiler_tensor(
                 context=f"Unsupported zero_pax.Tensor dtype for compiler conversion: {dt_val!r}",
             )
         )
-    return Ok(tensor.to_compiler_tensor())
+    return Ok(tensor._compiler_tensor)
 
 
 def _compiler_tensor_to_pax_tensor(
     tensor: CompilerTensor,
 ) -> Result[CompilerDomainError, Tensor]:
-    """Project a canonical `ml_switcheroo_compiler.Tensor` into a `zero_pax.Tensor`.
+    """Wrap a canonical `ml_switcheroo_compiler.Tensor` in `zero_pax.Tensor` with zero `.tolist()` copies.
 
     Args:
         tensor: Compiler `Tensor` instance.
 
     Returns:
-        `Ok(Tensor)` or `Err(InvariantViolationFault)` for unsupported wire dtypes.
+        `Ok(Tensor)` preserving any `ProxyTensor` handle, or `Err(InvariantViolationFault)`.
     """
     dt_val = tensor.dtype.value
     if dt_val not in _CANONICAL_PAX_DTYPE_MAP:
@@ -236,14 +243,14 @@ def _split_prng_key(
     key: JaxArray,
     num: int,
 ) -> Result[CompilerDomainError, tuple[JaxArray, ...]]:
-    """Deterministically split a `zero_jax` PRNG key into `num` subkeys.
+    """Deterministically split a `zero_jax` PRNG key into `num` `(2,)` subkeys via compiler ops.
 
     Args:
         key: Frontend PRNG key `JaxArray` of shape `(2,)`.
         num: Positive number of subkeys to derive.
 
     Returns:
-        `Ok` tuple of `num` subkey arrays or `Err(InvariantViolationFault)`.
+        `Ok` tuple of `num` subkey arrays of shape `(2,)` or `Err(InvariantViolationFault)`.
     """
     if num <= 0 or key.shape != (2,):
         return Err(
@@ -255,7 +262,12 @@ def _split_prng_key(
         )
     key_tensor = jax_array_to_compiler_tensor(key)
     split_t = ensure_tensor(_stateless_split(key_tensor, num))
-    return Ok(tuple(JaxArray(ensure_tensor(split_t[idx])) for idx in range(num)))
+    raw_parts = _compiler_split(split_t, num, axis=0)
+    subkeys: list[JaxArray] = []
+    for part in raw_parts:
+        sub_pax = _pax_reshape(Tensor.from_compiler_tensor(ensure_tensor(part)), (2,))
+        subkeys.append(JaxArray(sub_pax.to_compiler_tensor()))
+    return Ok(tuple(subkeys))
 
 
 def _prng_to_canonical_seed(key: JaxArray) -> Result[CompilerDomainError, CompilerTensor]:
@@ -307,70 +319,363 @@ ZERO_PAX_RNG_WITNESS: RNGDisciplineWitness[JaxArray] = RNGDisciplineWitness(
 )
 
 
-def _extract_flat_tensor_dict(
-    tree: TensorTree,
+def _validate_isomorphic_tensor_tree(
+    candidate: TensorTree,
+    template: TensorTree,
     subsystem: str,
-) -> Result[CompilerDomainError, dict[str, CompilerTensor]]:
-    """Validate and extract a flat `dict[str, CompilerTensor]` from a `TensorTree` mapping.
+) -> Result[CompilerDomainError, TensorTree]:
+    """Recursively validate that `candidate` is a `TensorTree` structurally isomorphic to `template`.
 
     Args:
-        tree: Candidate `TensorTree` expected to be a string-keyed mapping of `CompilerTensor` leaves.
-        subsystem: Diagnostic label for error reporting.
+        candidate: Candidate `TensorTree` supplied to `pure_forward` or `reconstruct`.
+        template: Reference `TensorTree` defining expected nested hierarchy.
+        subsystem: Diagnostic subsystem label.
 
     Returns:
-        `Ok` tensor dictionary or `Err(InvariantViolationFault)`.
+        `Ok` validated `TensorTree` copy or `Err(InvariantViolationFault)`.
     """
-    if not isinstance(tree, Mapping):
-        return Err(
-            InvariantViolationFault(
-                subsystem=subsystem,
-                invariant="expected_mapping_tensor_tree",
-                context=f"Expected Mapping[str, Tensor], got {type(tree)!r}",
-            )
-        )
-    extracted: dict[str, CompilerTensor] = {}
-    for key, val in tree.items():
-        if not isinstance(val, CompilerTensor):
+    if isinstance(template, CompilerTensor):
+        if not isinstance(candidate, CompilerTensor):
             return Err(
                 InvariantViolationFault(
                     subsystem=subsystem,
                     invariant="expected_tensor_leaf",
-                    context=f"Key {key!r} did not hold a CompilerTensor leaf",
+                    context="Expected CompilerTensor leaf matching template TensorTree",
                 )
             )
-        extracted[str(key)] = val
-    return Ok(extracted)
+        return Ok(candidate)
+    if isinstance(template, Mapping):
+        if not isinstance(candidate, Mapping) or set(candidate.keys()) != set(template.keys()):
+            return Err(
+                InvariantViolationFault(
+                    subsystem=subsystem,
+                    invariant="expected_isomorphic_mapping_tree",
+                    context="Candidate TensorTree mapping keys do not match template keys",
+                )
+            )
+        out_map: dict[str, TensorTree] = {}
+        for key in sorted(template.keys()):
+            sub_res = _validate_isomorphic_tensor_tree(candidate[key], template[key], subsystem)
+            if isinstance(sub_res, Err):
+                return sub_res
+            out_map[str(key)] = sub_res.value
+        return Ok(out_map)
+    seq_items: list[TensorTree] = []
+    if not isinstance(candidate, (list, tuple)) or len(candidate) != len(template):
+        return Err(
+            InvariantViolationFault(
+                subsystem=subsystem,
+                invariant="expected_isomorphic_sequence_tree",
+                context="Candidate TensorTree sequence arity does not match template",
+            )
+        )
+    for cand_item, tmpl_item in zip(candidate, template, strict=True):
+        sub_res = _validate_isomorphic_tensor_tree(cand_item, tmpl_item, subsystem)
+        if isinstance(sub_res, Err):
+            return sub_res
+        seq_items.append(sub_res.value)
+    return Ok(tuple(seq_items) if isinstance(template, tuple) else seq_items)
 
 
-def functionalize_pax_module(
-    module: PurePaxLayerModule,
-) -> Result[CompilerDomainError, FunctionalizedModule[PurePaxLayerModule]]:
-    """Decompose a `PurePaxLayerModule` into a `FunctionalizedModule` witness record.
+def _extract_praxis_layer_trees(
+    layer: BasePraxisLayer,
+) -> tuple[dict[str, TensorTree], dict[str, TensorTree]]:
+    """Recursively extract nested `(trainable_params, non_trainable_buffers)` `TensorTree`s from `layer`.
 
     Args:
-        module: Pure PyTree Praxis layer module instance.
+        layer: Root or child `BasePraxisLayer` instance.
 
     Returns:
-        `Ok` functionalized module witness.
+        Pair `(trainable_params_tree, non_trainable_buffers_tree)` with `CompilerTensor` leaves.
     """
+    layer._ensure_setup()
+    params_tree: dict[str, TensorTree] = {}
+    buffers_tree: dict[str, TensorTree] = {}
+    child_prefixes: list[str] = []
+
+    for sub_name, sub_layer in sorted(layer.sublayers.items()):
+        if isinstance(sub_layer, BasePraxisLayer):
+            child_prefixes.append(f"{sub_name}/")
+            sub_p, sub_b = _extract_praxis_layer_trees(sub_layer)
+            if sub_p:
+                params_tree[sub_name] = sub_p
+            if sub_b:
+                buffers_tree[sub_name] = sub_b
+
+    for name, param in sorted(layer.params.items()):
+        if any(name.startswith(cp) for cp in child_prefixes):
+            continue
+        params_tree[name] = param().to_compiler_tensor()
+
+    for b_name, buf in sorted(layer.non_trainable_buffers.items()):
+        if any(b_name.startswith(cp) for cp in child_prefixes):
+            continue
+        buffers_tree[b_name] = buf().to_compiler_tensor()
+
+    return params_tree, buffers_tree
+
+
+def _snapshot_praxis_hierarchy(
+    layer: BasePraxisLayer,
+) -> list[tuple[BasePraxisLayer, dict[str, BaseParameter], dict[str, BaseParameter]]]:
+    """Snapshot `params` and `non_trainable_buffers` across `layer` and all nested sublayers.
+
+    Args:
+        layer: Root `BasePraxisLayer` hierarchy.
+
+    Returns:
+        List of `(node, saved_params, saved_buffers)` records.
+    """
+    saved: list[tuple[BasePraxisLayer, dict[str, BaseParameter], dict[str, BaseParameter]]] = [
+        (layer, dict(layer.params), dict(layer.non_trainable_buffers))
+    ]
+    for sub in layer.sublayers.values():
+        if isinstance(sub, BasePraxisLayer):
+            saved.extend(_snapshot_praxis_hierarchy(sub))
+    return saved
+
+
+def _restore_praxis_hierarchy(
+    saved: list[tuple[BasePraxisLayer, dict[str, BaseParameter], dict[str, BaseParameter]]],
+) -> None:
+    """Restore snapshotted `params` and `non_trainable_buffers` across a `BasePraxisLayer` hierarchy.
+
+    Args:
+        saved: Snapshot list produced by `_snapshot_praxis_hierarchy`.
+    """
+    for node, p_map, b_map in saved:
+        node.params = p_map
+        node.non_trainable_buffers = b_map
+
+
+def _relink_praxis_parents(layer: BasePraxisLayer) -> None:
+    """Re-link `parent` references across deep-copied `BasePraxisLayer` hierarchies.
+
+    Args:
+        layer: Cloned root `BasePraxisLayer` instance.
+    """
+    for sub_name, sub_layer in layer.sublayers.items():
+        if isinstance(sub_layer, BasePraxisLayer):
+            sub_layer.parent = layer
+            sub_layer.name = sub_layer.name or sub_name
+            _relink_praxis_parents(sub_layer)
+
+
+def _bind_praxis_layer_trees(
+    layer: BasePraxisLayer,
+    params_tree: Mapping[str, TensorTree],
+    buffers_tree: Mapping[str, TensorTree],
+) -> None:
+    """Bind nested `CompilerTensor` parameter and buffer trees onto `layer` with zero copies.
+
+    Args:
+        layer: Target `BasePraxisLayer` node.
+        params_tree: Nested trainable parameter mapping for `layer`.
+        buffers_tree: Nested non-trainable buffer mapping for `layer`.
+    """
+    layer.params = {}
+    layer.non_trainable_buffers = {}
+    for sub_name, sub_layer in sorted(layer.sublayers.items()):
+        if isinstance(sub_layer, BasePraxisLayer):
+            sub_p_raw = params_tree.get(sub_name, {})
+            sub_b_raw = buffers_tree.get(sub_name, {})
+            sub_p_map: Mapping[str, TensorTree] = (
+                sub_p_raw if isinstance(sub_p_raw, Mapping) else {}
+            )
+            sub_b_map: Mapping[str, TensorTree] = (
+                sub_b_raw if isinstance(sub_b_raw, Mapping) else {}
+            )
+            _bind_praxis_layer_trees(sub_layer, sub_p_map, sub_b_map)
+
+    for key, val in params_tree.items():
+        if isinstance(val, CompilerTensor):
+            layer.register_parameter(key, Tensor.from_compiler_tensor(val))
+
+    for b_key, b_val in buffers_tree.items():
+        if isinstance(b_val, CompilerTensor):
+            layer.register_buffer(b_key, Tensor.from_compiler_tensor(b_val))
+
+
+def _collect_updated_buffers_tree(
+    layer: BasePraxisLayer,
+    buffers_tree: Mapping[str, TensorTree],
+    sink: Mapping[int, Mapping[str, Tensor]],
+) -> dict[str, TensorTree]:
+    """Build the functionally updated `non_trainable_buffers` tree from captured `update_buffer` entries.
+
+    Args:
+        layer: Root or child `BasePraxisLayer` node.
+        buffers_tree: Input buffer `TensorTree` mapping for `layer`.
+        sink: Functional buffer update sink captured during `pure_forward`.
+
+    Returns:
+        Updated nested buffer `TensorTree` preserving structure and unchanged leaves.
+    """
+    updated: dict[str, TensorTree] = {}
+    own_updates = sink.get(id(layer), {})
+    for b_key, b_val in sorted(buffers_tree.items()):
+        if isinstance(b_val, CompilerTensor):
+            updated[b_key] = (
+                own_updates[b_key].to_compiler_tensor() if b_key in own_updates else b_val
+            )
+        else:
+            sub_layer = layer.sublayers.get(b_key)
+            updated[b_key] = (
+                _collect_updated_buffers_tree(sub_layer, b_val, sink)
+                if (isinstance(b_val, Mapping) and isinstance(sub_layer, BasePraxisLayer))
+                else b_val
+            )
+    return updated
+
+
+def _functionalize_praxis_layer(
+    layer: BasePraxisLayer,
+) -> Result[CompilerDomainError, FunctionalizedModule[PaxModuleLike]]:
+    """Decompose a stateful `BasePraxisLayer` hierarchy into a pure `FunctionalizedModule`.
+
+    Args:
+        layer: Root `BasePraxisLayer` hierarchy (`ZeroPaxMLP`, `ZeroPaxCNN`, `ZeroPaxNanoGPT`, etc.).
+
+    Returns:
+        `Ok(FunctionalizedModule)` with nested `trainable_params` and `non_trainable_buffers`.
+    """
+    template_params, template_buffers = _extract_praxis_layer_trees(layer)
+
+    def _pure_forward(
+        params_tree: TensorTree,
+        buffers_tree: TensorTree,
+        inputs: tuple[CompilerTensor, ...],
+    ) -> Result[CompilerDomainError, tuple[TensorTree, TensorTree]]:
+        """Execute `layer` purely on `(params_tree, buffers_tree, inputs)` without mutating `layer`.
+
+        Args:
+            params_tree: Nested trainable parameter `TensorTree` (eager or `ProxyTensor` leaves).
+            buffers_tree: Nested non-trainable buffer `TensorTree` (eager or `ProxyTensor` leaves).
+            inputs: Tuple of positional input `CompilerTensor`s.
+
+        Returns:
+            `Ok((output_tensor_tree, updated_buffers_tree))` or `Err(CompilerDomainError)`.
+        """
+        p_res = _validate_isomorphic_tensor_tree(
+            params_tree,
+            template_params,
+            "zero_pax.functionalize.praxis.params",
+        )
+        if isinstance(p_res, Err):
+            return p_res
+        b_res = _validate_isomorphic_tensor_tree(
+            buffers_tree,
+            template_buffers,
+            "zero_pax.functionalize.praxis.buffers",
+        )
+        if isinstance(b_res, Err):
+            return b_res
+        if not inputs:
+            return Err(
+                InvariantViolationFault(
+                    subsystem="zero_pax.functionalize.praxis",
+                    invariant="non_empty_inputs",
+                    context="Expected at least one input CompilerTensor for BasePraxisLayer forward",
+                )
+            )
+        p_map: Mapping[str, TensorTree] = p_res.value if isinstance(p_res.value, Mapping) else {}
+        b_map: Mapping[str, TensorTree] = b_res.value if isinstance(b_res.value, Mapping) else {}
+        pax_inputs = tuple(Tensor.from_compiler_tensor(inp) for inp in inputs)
+
+        saved = _snapshot_praxis_hierarchy(layer)
+        try:
+            _bind_praxis_layer_trees(layer, p_map, b_map)
+            with capture_functional_buffer_updates() as sink:
+                out_pax = layer(pax_inputs[0], *pax_inputs[1:])
+                new_buffers = _collect_updated_buffers_tree(layer, b_map, sink)
+            return Ok((out_pax.to_compiler_tensor(), new_buffers))
+        finally:
+            _restore_praxis_hierarchy(saved)
 
     def _reconstruct(
         params_tree: TensorTree,
         buffers_tree: TensorTree,
-    ) -> Result[CompilerDomainError, PurePaxLayerModule]:
-        """Reconstruct `PurePaxLayerModule` from updated parameter and buffer trees.
+    ) -> Result[CompilerDomainError, PaxModuleLike]:
+        """Reconstruct a cloned `BasePraxisLayer` hierarchy bound to `(params_tree, buffers_tree)`.
+
+        Args:
+            params_tree: Updated nested trainable parameter `TensorTree`.
+            buffers_tree: Updated nested non-trainable buffer `TensorTree`.
+
+        Returns:
+            `Ok(cloned_layer)` or `Err(InvariantViolationFault)`.
+        """
+        p_res = _validate_isomorphic_tensor_tree(
+            params_tree,
+            template_params,
+            "zero_pax.functionalize.praxis.params",
+        )
+        if isinstance(p_res, Err):
+            return p_res
+        b_res = _validate_isomorphic_tensor_tree(
+            buffers_tree,
+            template_buffers,
+            "zero_pax.functionalize.praxis.buffers",
+        )
+        if isinstance(b_res, Err):
+            return b_res
+        cloned = layer.model_copy(deep=True)
+        cloned.parent = None
+        _relink_praxis_parents(cloned)
+        p_map: Mapping[str, TensorTree] = p_res.value if isinstance(p_res.value, Mapping) else {}
+        b_map: Mapping[str, TensorTree] = b_res.value if isinstance(b_res.value, Mapping) else {}
+        _bind_praxis_layer_trees(cloned, p_map, b_map)
+        return Ok(cloned)
+
+    return Ok(
+        FunctionalizedModule(
+            trainable_params=template_params,
+            non_trainable_buffers=template_buffers,
+            pure_forward=_pure_forward,
+            reconstruct=_reconstruct,
+        )
+    )
+
+
+def functionalize_pax_module(
+    module: PaxModuleLike,
+) -> Result[CompilerDomainError, FunctionalizedModule[PaxModuleLike]]:
+    """Decompose a `BasePraxisLayer` hierarchy or `PurePaxLayerModule` into a `FunctionalizedModule`.
+
+    Args:
+        module: `BasePraxisLayer` hierarchy or `PurePaxLayerModule` instance.
+
+    Returns:
+        `Ok` functionalized module witness supporting arbitrary nested `TensorTree`s.
+    """
+    if isinstance(module, BasePraxisLayer):
+        return _functionalize_praxis_layer(module)
+
+    def _reconstruct_pure(
+        params_tree: TensorTree,
+        buffers_tree: TensorTree,
+    ) -> Result[CompilerDomainError, PaxModuleLike]:
+        """Reconstruct `PurePaxLayerModule` from updated nested parameter and buffer trees.
 
         Args:
             params_tree: Reconstructed trainable parameter tree.
             buffers_tree: Reconstructed non-trainable Praxis state buffer tree.
 
         Returns:
-            `Ok` rebuilt module or `Err(InvariantViolationFault)`.
+            `Ok` rebuilt `PurePaxLayerModule` or `Err(InvariantViolationFault)`.
         """
-        params_res = _extract_flat_tensor_dict(params_tree, "zero_pax.functionalize.params")
+        params_res = _validate_isomorphic_tensor_tree(
+            params_tree,
+            module.params,
+            "zero_pax.functionalize.params",
+        )
         if isinstance(params_res, Err):
             return params_res
-        buffers_res = _extract_flat_tensor_dict(buffers_tree, "zero_pax.functionalize.buffers")
+        buffers_res = _validate_isomorphic_tensor_tree(
+            buffers_tree,
+            module.buffers,
+            "zero_pax.functionalize.buffers",
+        )
         if isinstance(buffers_res, Err):
             return buffers_res
         return Ok(
@@ -383,10 +688,10 @@ def functionalize_pax_module(
 
     return Ok(
         FunctionalizedModule(
-            trainable_params=dict(module.params),
-            non_trainable_buffers=dict(module.buffers),
+            trainable_params=module.params,
+            non_trainable_buffers=module.buffers,
             pure_forward=module.forward_fn,
-            reconstruct=_reconstruct,
+            reconstruct=_reconstruct_pure,
         )
     )
 
@@ -455,7 +760,7 @@ ZERO_PAX_EQUALITY_WITNESSES: DialectEqualityWitnesses[Tensor, str, JaxDevice, Ja
 )
 
 ZERO_PAX_DIALECT_CONTRACT: FrontendDialectContract[
-    Tensor, str, JaxDevice, PurePaxLayerModule, JaxArray
+    Tensor, str, JaxDevice, PaxModuleLike, JaxArray
 ] = FrontendDialectContract(
     dialect_name="zero_pax",
     spatial_layout=SpatialLayout.NHWC,
@@ -483,9 +788,20 @@ def _linear_pure_forward(
     Returns:
         `Ok((output, buffers))` or `Err(InvariantViolationFault)`.
     """
-    p_res = _extract_flat_tensor_dict(params, "zero_pax.sample_module.params")
-    if isinstance(p_res, Err):
-        return p_res
+    if (
+        not isinstance(params, Mapping)
+        or "w" not in params
+        or "b" not in params
+        or not isinstance(params["w"], CompilerTensor)
+        or not isinstance(params["b"], CompilerTensor)
+    ):
+        return Err(
+            InvariantViolationFault(
+                subsystem="zero_pax.sample_module.params",
+                invariant="expected_w_and_b_tensors",
+                context="Expected Mapping with CompilerTensor leaves 'w' and 'b'",
+            )
+        )
     if not inputs:
         return Err(
             InvariantViolationFault(
@@ -494,15 +810,18 @@ def _linear_pure_forward(
                 context="Expected at least one input tensor",
             )
         )
-    prod = _compiler_matmul(inputs[0], p_res.value["w"])
-    out = _compiler_add(prod, p_res.value["b"])
+    prod = _compiler_matmul(inputs[0], params["w"])
+    out = _compiler_add(prod, params["b"])
     return Ok((out, buffers))
 
 
 def build_default_pax_dialect_samples() -> DialectLawSamples[
-    Tensor, str, JaxDevice, PurePaxLayerModule, JaxArray
+    Tensor, str, JaxDevice, PaxModuleLike, JaxArray
 ]:
     """Construct canonical sample values covering all five `FrontendDialectContract` law axes.
+
+    Includes both a `PurePaxLayerModule` and a composite `BasePraxisLayer` (`MLPBlock`)
+    hierarchy to verify recursive nested `TensorTree` functionalization laws.
 
     Returns:
         Sample suite for `verify_frontend_dialect_laws`.
@@ -516,11 +835,17 @@ def build_default_pax_dialect_samples() -> DialectLawSamples[
     pax_b = Tensor.from_compiler_tensor(t_b)
     key0 = JaxArray(_compiler_array([0, 0], dtype=CompilerDType.int32))
     key7 = JaxArray(_compiler_array([0, 7], dtype=CompilerDType.int32))
-    sample_mod = PurePaxLayerModule(
+    sample_pure_mod = PurePaxLayerModule(
         params={"w": t_w, "b": t_bias},
         buffers={"step": t_step},
         forward_fn=_linear_pure_forward,
     )
+    sample_praxis_mlp = MLPBlock(
+        num_layers=2,
+        hidden_dims=2,
+        params_init=WeightInit(method="xavier", scale=0.5, seed=3),
+    )
+    _ = sample_praxis_mlp(pax_a)
     return DialectLawSamples(
         frontend_tensors=(pax_a, pax_b),
         compiler_tensors=(t_a, t_b),
@@ -532,7 +857,7 @@ def build_default_pax_dialect_samples() -> DialectLawSamples[
         ),
         frontend_devices=(JaxDevice("cpu", 0), JaxDevice("cpu", 1)),
         compiler_devices=(CompilerDevice("cpu", 0), CompilerDevice("cpu", 1)),
-        sample_modules=(sample_mod,),
+        sample_modules=(sample_pure_mod, sample_praxis_mlp),
         sample_inputs=(t_a,),
         sample_rngs=(key0, key7),
     )
@@ -564,6 +889,7 @@ __all__ = [
     "ZERO_PAX_RNG_WITNESS",
     "ZERO_PAX_TENSOR_EQ",
     "ZERO_PAX_TENSOR_ISO",
+    "PaxModuleLike",
     "PurePaxLayerModule",
     "build_default_pax_dialect_samples",
     "functionalize_pax_module",
