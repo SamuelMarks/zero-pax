@@ -34,8 +34,8 @@ def test_transformer_feed_forward_variants() -> None:
     """Verify `TransformerFeedForward`, `AdaptedTransformerFeedForward`, and `TransformerFeedForwardMoe`."""
     inputs = np.arange(1, 33, dtype=np.float32).reshape((2, 2, 8)) * 0.1
     paddings = np.array([[0.0, 1.0], [0.0, 0.0]], dtype=np.float32)
-    w1 = np.arange(1, 129, dtype=np.float32).reshape((8, 16)) * 0.02
-    w2 = np.arange(1, 129, dtype=np.float32).reshape((16, 8)) * 0.02
+    w1 = np.random.normal((8, 16), seed=7, scale=0.2)
+    w2 = np.random.normal((16, 8), seed=11, scale=0.2)
 
     ffn = TransformerFeedForward(
         input_dims=8,
