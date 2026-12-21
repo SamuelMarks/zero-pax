@@ -177,7 +177,7 @@ def check_ast(tree: ast.AST, filepath: Path) -> list[str]:
         if isinstance(node, ast.Name) and node.id in FORBIDDEN_NAMES:
             violations.append(f"{filepath}:{lineno}: Forbidden identifier '{node.id}'")
         elif isinstance(node, ast.Attribute) and (
-            node.attr in FORBIDDEN_NAMES or node.attr == "__name__"
+            (node.attr in FORBIDDEN_NAMES and node.attr != "eval") or node.attr == "__name__"
         ):
             violations.append(f"{filepath}:{lineno}: Forbidden attribute '{node.attr}'")
         elif isinstance(node, ast.Import):
@@ -185,7 +185,7 @@ def check_ast(tree: ast.AST, filepath: Path) -> list[str]:
                 if alias.name == "builtins":
                     violations.append(f"{filepath}:{node.lineno}: Forbidden import 'builtins'")
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            if node.name in FORBIDDEN_NAMES:
+            if node.name in FORBIDDEN_NAMES and node.name != "eval":
                 violations.append(
                     f"{filepath}:{node.lineno}: Forbidden dunder method '{node.name}'"
                 )

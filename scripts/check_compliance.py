@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Validate zero_pax API, hierarchy, types, defaults, and docstrings against ml-ecosystem-snapshots v0.0.9."""
+"""Validate zero_pax API, hierarchy, types, defaults, and docstrings against ml-ecosystem-snapshots v0.0.11."""
 
 from __future__ import annotations
 
@@ -17,18 +17,21 @@ from types import ModuleType
 from ml_ecosystem_snapshots.errors import format_snapshot_error
 from ml_ecosystem_snapshots.models import JsonValue as SnapshotJsonValue
 from ml_ecosystem_snapshots.proofs import (
+    DeterministicSnapshotPhase,
     EnvelopeAndHydratedPhase,
     ProvenSnapshot,
     prove_envelope_valid,
+    upgrade_to_deterministic,
     upgrade_to_hydrated,
 )
-from ml_switcheroo_ir import Err, Invalid, Ok, Result
+from ml_switcheroo_types import Err, Invalid, Ok, Result
 from pydantic import BaseModel
 
 import zero_pax
 from zero_pax.praxis.layers import EXPORTED_NAMES, LAYER_REGISTRY
 
 RELEASE_SNAPSHOT_FILENAME: str = "pax_v1.4.0.json"
+MAXTEXT_SNAPSHOT_FILENAME: str = "maxtext_v0.2.7.json"
 
 _ENUM_CONSTRUCTOR_PARAMS: frozenset[str] = frozenset(
     {
@@ -100,19 +103,23 @@ FORBIDDEN_SIBLING_FRAMEWORKS: tuple[str, ...] = (
 )
 
 
-def _find_snapshot_path(cache_root: Path | None = None) -> Path | None:
-    """Locate `pax_v1.4.0.json` via `cache_root` or bundled `ml_ecosystem_snapshots` package resources.
+def _find_snapshot_path(
+    cache_root: Path | None = None,
+    filename: str = RELEASE_SNAPSHOT_FILENAME,
+) -> Path | None:
+    """Locate `filename` via `cache_root` or bundled `ml_ecosystem_snapshots` package resources.
 
     Args:
         cache_root: Optional override directory for snapshot lookup.
+        filename: Target snapshot JSON filename (`'pax_v1.4.0.json'` or `'maxtext_v0.2.7.json'`).
 
     Returns:
-        Path to `pax_v1.4.0.json` if found, otherwise `None`.
+        Path to `filename` if found, otherwise `None`.
     """
     if cache_root is not None:
         for candidate in (
-            cache_root / RELEASE_SNAPSHOT_FILENAME,
-            cache_root / "snapshots" / RELEASE_SNAPSHOT_FILENAME,
+            cache_root / filename,
+            cache_root / "snapshots" / filename,
         ):
             if candidate.is_file():
                 return candidate
@@ -122,7 +129,7 @@ def _find_snapshot_path(cache_root: Path | None = None) -> Path | None:
         str(
             importlib.resources.files("ml_ecosystem_snapshots")
             .joinpath("snapshots")
-            .joinpath(RELEASE_SNAPSHOT_FILENAME)
+            .joinpath(filename)
         )
     )
     return resource_path if resource_path.is_file() else None
@@ -153,6 +160,27 @@ def load_proven_pax_snapshot(
         reasons = "; ".join(format_snapshot_error(err) for err in hyd_val.errors.to_tuple())
         return Err(f"Snapshot hydration failed in {snapshot_path}: {reasons}")
     return Ok(hyd_val.value)
+
+
+def load_proven_maxtext_snapshot(
+    snapshot_path: Path,
+) -> Result[str, ProvenSnapshot[DeterministicSnapshotPhase]]:
+    """Certify `maxtext_v0.2.7.json` through `prove_envelope_valid -> upgrade_to_hydrated -> upgrade_to_deterministic`.
+
+    Args:
+        snapshot_path: Filesystem path to `maxtext_v0.2.7.json`.
+
+    Returns:
+        `Ok(ProvenSnapshot[DeterministicSnapshotPhase])` or `Err(diagnostic_message)`.
+    """
+    hyd_res = load_proven_pax_snapshot(snapshot_path)
+    if isinstance(hyd_res, Err):
+        return hyd_res
+    det_val = upgrade_to_deterministic(hyd_res.value)
+    if isinstance(det_val, Invalid):
+        reasons = "; ".join(format_snapshot_error(err) for err in det_val.errors.to_tuple())
+        return Err(f"Snapshot determinism proof failed in {snapshot_path}: {reasons}")
+    return Ok(det_val.value)
 
 
 def _parse_expected_default(
@@ -414,13 +442,17 @@ def main(
     plan_path: Path | None = None,
     snapshot_path: Path | None = None,
     cache_root: Path | None = None,
+    maxtext_snapshot_path: Path | None = None,
 ) -> int:
-    """Run the API and signature compliance check against `ml-ecosystem-snapshots` v0.0.9.
+    """Run the API and signature compliance check against `ml-ecosystem-snapshots` v0.0.11.
+
+    Validates `zero_pax` against `pax_v1.4.0.json` and certifies `maxtext_v0.2.7.json`.
 
     Args:
         plan_path: Optional override path to `SEMANTIC_PLAN.md`.
         snapshot_path: Optional override path to `pax_v1.4.0.json`.
         cache_root: Optional override directory for snapshot lookup.
+        maxtext_snapshot_path: Optional override path to `maxtext_v0.2.7.json`.
 
     Returns:
         Exit code 0 on 100% compliance, 1 otherwise.
@@ -435,6 +467,19 @@ def main(
     else:
         errors.extend(verify_snapshot_compliance(eff_snap))
 
+    if snapshot_path is None or maxtext_snapshot_path is not None:
+        eff_maxtext = (
+            maxtext_snapshot_path
+            if maxtext_snapshot_path is not None
+            else _find_snapshot_path(cache_root, MAXTEXT_SNAPSHOT_FILENAME)
+        )
+        if eff_maxtext is None:
+            errors.append(f"Missing snapshot file: {MAXTEXT_SNAPSHOT_FILENAME}")
+        else:
+            maxtext_res = load_proven_maxtext_snapshot(eff_maxtext)
+            if isinstance(maxtext_res, Err):
+                errors.append(maxtext_res.error)
+
     if errors:
         print(f"Compliance Check Failed with {len(errors)} error(s):")
         for err in errors[:50]:
@@ -442,7 +487,7 @@ def main(
         return 1
 
     print(
-        "Compliance Check Passed! 100.0% compliant with ml-ecosystem-snapshots v0.0.9 pax_v1.4.0.json (108/108 ProvenSnapshot APIs, hierarchy, types, defaults, and docstrings)."
+        "Compliance Check Passed! 100.0% compliant with ml-ecosystem-snapshots v0.0.11 pax_v1.4.0.json (108/108 ProvenSnapshot APIs) and maxtext_v0.2.7.json."
     )
     return 0
 

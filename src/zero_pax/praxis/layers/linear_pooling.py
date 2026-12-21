@@ -156,6 +156,12 @@ class Linear(BasePraxisLayer):
     weight_init: WeightInit | None = None
     einsum_tpl: LayerTpl = None
 
+    def setup(self) -> None:
+        """Eagerly allocate projection weight `w` and `einsum` sublayer when `input_dims > 0` and `output_dims > 0`."""
+        if self.input_dims > 0 and self.output_dims > 0:
+            _ = self.get_variable("w", (self.input_dims, self.output_dims), init=self.weight_init)
+            _ = self.get_sublayer("einsum", self.einsum_tpl, EinsumOp(equation="...d,df->...f"))
+
     def __call__(
         self,
         inputs: TensorOrScalar,
@@ -206,6 +212,16 @@ class Bias(BasePraxisLayer):
 
     dims: int = 0
     bias_init: float | WeightInit | None = 0.0
+
+    def setup(self) -> None:
+        """Eagerly allocate bias parameter `b` when `dims > 0`."""
+        if self.dims > 0:
+            eff_init = (
+                WeightInit(method="constant", scale=self.bias_init)
+                if isinstance(self.bias_init, (int, float))
+                else self.bias_init
+            )
+            _ = self.get_variable("b", (self.dims,), init=eff_init)
 
     def __call__(
         self,

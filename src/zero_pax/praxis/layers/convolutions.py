@@ -49,6 +49,18 @@ class Conv2D(BasePraxisLayer):
     mask_t: TensorOrScalar | None = None
     einsum_tpl: LayerTpl = None
 
+    def setup(self) -> None:
+        """Eagerly allocate convolution kernel `w` (and optional bias `b` / sublayers) when `filter_shape` is positive."""
+        if all(d > 0 for d in self.filter_shape):
+            fh, fw, f_in, f_out = self.filter_shape
+            _ = self.get_variable("w", (fh, fw, f_in, f_out), init=self.kernel_init)
+            if self.weight_norm_tpl is not None:
+                _ = self.get_sublayer("weight_norm", self.weight_norm_tpl, Identity())
+            if self.einsum_tpl is not None:
+                _ = self.get_sublayer("einsum", self.einsum_tpl, Identity())
+            if self.bias:
+                _ = self.get_variable("b", (f_out,), init=self.bias_init)
+
     def _compute_temporal_output_paddings(self, paddings: Tensor, h_in: int) -> Tensor:
         """Compute output temporal paddings after strided or VALID 2D convolution.
 

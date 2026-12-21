@@ -1,4 +1,4 @@
-"""ml-switcheroo-compiler v0.0.5 FrontendDialectContract, zero-copy CheckedIso, and BasePraxisLayer functionalization."""
+"""ml-switcheroo-compiler v0.0.7 FrontendDialectContract, Tier-0 layout/paradigm witnesses, and BasePraxisLayer functionalization."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TypeAlias
 
+from ml_switcheroo_compiler import FrozenTensorArchive
 from ml_switcheroo_compiler.contracts import (
     CheckedIso,
     DialectEqualityWitnesses,
@@ -14,15 +15,12 @@ from ml_switcheroo_compiler.contracts import (
     FunctionalizedModule,
     PureForwardFn,
     RNGDisciplineWitness,
-    SpatialLayout,
-    StateParadigm,
     TensorTree,
     compose_checked_iso,
     invert_checked_iso,
     verify_frontend_dialect_laws,
 )
 from ml_switcheroo_compiler.core.device import Device as CompilerDevice
-from ml_switcheroo_compiler.core.dtype import DType as CompilerDType
 from ml_switcheroo_compiler.core.errors import (
     CompilerDomainError,
     InvariantViolationFault,
@@ -36,25 +34,41 @@ from ml_switcheroo_compiler.ops import split as _compiler_split
 from ml_switcheroo_compiler.ops.random_stateless import (
     stateless_split as _stateless_split,
 )
-from ml_switcheroo_ir import (
+from ml_switcheroo_types import (
     Codec,
     CodecError,
+    ConvKernelLayout,
+    Device,
+    DeviceType,
+    DType,
     Eq,
     Err,
     NonEmpty,
     Ok,
+    OpSchema,
+    PyTreeNodeTypeclass,
     Result,
+    SpatialLayout,
+    StateParadigm,
+    TreeDef,
     Validation,
 )
 from zero_jax import Device as JaxDevice
 from zero_jax._algebra.dialect import ZERO_JAX_TENSOR_ISO
 from zero_jax.numpy import ndarray as JaxArray
 
-from zero_pax._tensor_core import Tensor
+from zero_pax._errors import (
+    LayerParameterDomainFault,
+    ShapeBroadcastDomainFault,
+    raise_pax_domain_error,
+)
+from zero_pax._tensor_core import Tensor, eager_execution_scope
 from zero_pax._tensor_core import reshape as _pax_reshape
 from zero_pax.praxis.base import BasePraxisLayer, capture_functional_buffer_updates
 from zero_pax.praxis.layers.linear_pooling import MLPBlock
 from zero_pax.types import BaseParameter, WeightInit
+
+CompilerDType = DType
 
 _CANONICAL_PAX_DTYPE_MAP: dict[str, CompilerDType] = {
     "float64": CompilerDType.float64,
@@ -759,12 +773,16 @@ ZERO_PAX_EQUALITY_WITNESSES: DialectEqualityWitnesses[Tensor, str, JaxDevice, Ja
     )
 )
 
+ZERO_PAX_CONV_KERNEL_LAYOUT: ConvKernelLayout = ConvKernelLayout.HWIO
+ZERO_PAX_SPATIAL_LAYOUT: SpatialLayout = SpatialLayout.NHWC
+ZERO_PAX_STATE_PARADIGM: StateParadigm = StateParadigm.PURE_PYTREE
+
 ZERO_PAX_DIALECT_CONTRACT: FrontendDialectContract[
     Tensor, str, JaxDevice, PaxModuleLike, JaxArray
 ] = FrontendDialectContract(
     dialect_name="zero_pax",
-    spatial_layout=SpatialLayout.NHWC,
-    state_paradigm=StateParadigm.PURE_PYTREE,
+    spatial_layout=ZERO_PAX_SPATIAL_LAYOUT,
+    state_paradigm=ZERO_PAX_STATE_PARADIGM,
     tensor_iso=ZERO_PAX_TENSOR_ISO,
     dtype_codec=ZERO_PAX_DTYPE_CODEC,
     device_codec=ZERO_PAX_DEVICE_CODEC,
@@ -863,6 +881,150 @@ def build_default_pax_dialect_samples() -> DialectLawSamples[
     )
 
 
+def _index_praxis_layer_slots(
+    layer: BasePraxisLayer,
+    prefix: str = "",
+) -> dict[str, tuple[bool, BasePraxisLayer, str, Tensor]]:
+    """Index all leaf trainable parameters and non-trainable buffers across `layer` and its sublayers.
+
+    Args:
+        layer: Root or child `BasePraxisLayer` node to inspect.
+        prefix: Active slash-delimited scope prefix.
+
+    Returns:
+        Dictionary mapping canonical slash-delimited slot paths to `(is_trainable, owner_layer, local_key, current_tensor)`.
+    """
+    layer._ensure_setup()
+    slots: dict[str, tuple[bool, BasePraxisLayer, str, Tensor]] = {}
+    child_prefixes: list[str] = []
+
+    for sub_name, sub_layer in sorted(layer.sublayers.items()):
+        if isinstance(sub_layer, BasePraxisLayer):
+            child_pfx = f"{sub_name}/"
+            child_prefixes.append(child_pfx)
+            slots.update(_index_praxis_layer_slots(sub_layer, prefix=f"{prefix}{child_pfx}"))
+
+    for p_name, param in sorted(layer.params.items()):
+        if any(p_name.startswith(cp) for cp in child_prefixes):
+            continue
+        slots[f"{prefix}{p_name}"] = (True, layer, p_name, param())
+
+    for b_name, buf in sorted(layer.non_trainable_buffers.items()):
+        if any(b_name.startswith(cp) for cp in child_prefixes):
+            continue
+        slots[f"{prefix}{b_name}"] = (False, layer, b_name, buf())
+
+    return slots
+
+
+def _sync_hydrated_ancestor_path(
+    root: BasePraxisLayer,
+    slot_path: str,
+    is_trainable: bool,
+    hydrated: Tensor,
+) -> None:
+    """Synchronize `hydrated` across `root` and every intermediate sublayer along `slot_path`.
+
+    Args:
+        root: Root `BasePraxisLayer` instance.
+        slot_path: Canonical slash-delimited slot path (`'attn/q_norm/scale'`, `'bn/moving_mean'`, etc.).
+        is_trainable: `True` for trainable `params`, `False` for `non_trainable_buffers`.
+        hydrated: Concrete eager `Tensor` payload.
+    """
+    target_map = root.params if is_trainable else root.non_trainable_buffers
+    target_map[slot_path] = BaseParameter(hydrated)
+    if "/" in slot_path:
+        parts = slot_path.split("/")
+        curr: BasePraxisLayer = root
+        for idx, part in enumerate(parts[:-1]):
+            sub = curr.sublayers[part]
+            assert isinstance(sub, BasePraxisLayer)
+            rem_key = "/".join(parts[idx + 1 :])
+            sub_map = sub.params if is_trainable else sub.non_trainable_buffers
+            sub_map[rem_key] = BaseParameter(hydrated)
+            curr = sub
+
+
+def hydrate_pax_layer_from_archive(
+    layer: BasePraxisLayer,
+    archive: FrozenTensorArchive,
+    mapping: Mapping[str, str],
+) -> None:
+    """Populate nested `params` and `non_trainable_buffers` on `layer` from a `FrozenTensorArchive`.
+
+    Accepts both slash-delimited (`'attn/q_norm/scale'`) and dot-delimited (`'attn.q_norm.scale'`)
+    slot paths in `mapping`, reshapes flat archive entries to each allocated slot's concrete shape
+    and dtype, and updates `layer` atomically after validating all entries.
+
+    Args:
+        layer: Target `BasePraxisLayer` hierarchy to hydrate.
+        archive: Canonical immutable `FrozenTensorArchive` holding flat `float` payloads.
+        mapping: Mapping from layer parameter/buffer slot path to archive entry key
+            (also accepts `{archive_key: slot_path}` when unambiguous).
+    """
+    with eager_execution_scope():
+        slot_index = _index_praxis_layer_slots(layer)
+        archive_dict = archive.to_dict()
+        layer_label = layer.name or "BasePraxisLayer"
+        staged: list[tuple[str, bool, BasePraxisLayer, str, Tensor]] = []
+
+        for raw_k, raw_v in mapping.items():
+            norm_k = raw_k.strip().replace(".", "/").strip("/")
+            norm_v = raw_v.strip().replace(".", "/").strip("/")
+            if norm_k in slot_index:
+                slot_path = norm_k
+                archive_key = raw_v
+            elif norm_v in slot_index and raw_k in archive_dict:
+                slot_path = norm_v
+                archive_key = raw_k
+            else:
+                raise_pax_domain_error(
+                    LayerParameterDomainFault(
+                        layer_name=layer_label,
+                        param_name=raw_k,
+                        constraint=f"Unknown parameter or buffer slot {raw_k!r} on {layer_label!r}.",
+                        is_key_error=True,
+                    )
+                )
+
+            if archive_key not in archive_dict:
+                raise_pax_domain_error(
+                    LayerParameterDomainFault(
+                        layer_name=layer_label,
+                        param_name=archive_key,
+                        constraint=(
+                            f"Archive entry {archive_key!r} mapped to {slot_path!r} "
+                            "is missing from FrozenTensorArchive."
+                        ),
+                        is_key_error=True,
+                    )
+                )
+
+            is_trainable, owner_layer, local_key, cur_tensor = slot_index[slot_path]
+            flat_vals = archive_dict[archive_key]
+            if len(flat_vals) != cur_tensor.size:
+                raise_pax_domain_error(
+                    ShapeBroadcastDomainFault(
+                        lhs_shape=(len(flat_vals),),
+                        rhs_shape=cur_tensor.shape,
+                        operation="hydrate_pax_layer_from_archive",
+                        detail=(
+                            f"Archive entry {archive_key!r} has {len(flat_vals)} elements, "
+                            f"expected {cur_tensor.size} for slot {slot_path!r} of shape {cur_tensor.shape}."
+                        ),
+                    )
+                )
+            hydrated_t = Tensor(flat_vals, cur_tensor.shape, dtype=cur_tensor.dtype)
+            staged.append((slot_path, is_trainable, owner_layer, local_key, hydrated_t))
+
+        for slot_path, is_trainable, owner_layer, local_key, hydrated_t in staged:
+            if is_trainable:
+                owner_layer.register_parameter(local_key, hydrated_t)
+            else:
+                owner_layer.register_buffer(local_key, hydrated_t)
+            _sync_hydrated_ancestor_path(layer, slot_path, is_trainable, hydrated_t)
+
+
 def verify_zero_pax_dialect_contract() -> Validation[NonEmpty[CompilerDomainError], None]:
     """Verify that `ZERO_PAX_DIALECT_CONTRACT` satisfies all `FrontendDialectContract` laws.
 
@@ -878,6 +1040,18 @@ def verify_zero_pax_dialect_contract() -> Validation[NonEmpty[CompilerDomainErro
 
 __all__ = [
     "COMPILER_TENSOR_VALUE_EQ",
+    "ConvKernelLayout",
+    "DType",
+    "Device",
+    "DeviceType",
+    "OpSchema",
+    "PaxModuleLike",
+    "PurePaxLayerModule",
+    "PyTreeNodeTypeclass",
+    "SpatialLayout",
+    "StateParadigm",
+    "TreeDef",
+    "ZERO_PAX_CONV_KERNEL_LAYOUT",
     "ZERO_PAX_DEVICE_CODEC",
     "ZERO_PAX_DEVICE_EQ",
     "ZERO_PAX_DIALECT_CONTRACT",
@@ -887,12 +1061,13 @@ __all__ = [
     "ZERO_PAX_JAX_ARRAY_EQ",
     "ZERO_PAX_JAX_ARRAY_ISO",
     "ZERO_PAX_RNG_WITNESS",
+    "ZERO_PAX_SPATIAL_LAYOUT",
+    "ZERO_PAX_STATE_PARADIGM",
     "ZERO_PAX_TENSOR_EQ",
     "ZERO_PAX_TENSOR_ISO",
-    "PaxModuleLike",
-    "PurePaxLayerModule",
     "build_default_pax_dialect_samples",
     "functionalize_pax_module",
+    "hydrate_pax_layer_from_archive",
     "jax_array_to_compiler_tensor",
     "verify_zero_pax_dialect_contract",
 ]

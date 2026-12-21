@@ -13,6 +13,7 @@ from pathlib import Path
 ALLOWED_RUNTIME_PACKAGES: frozenset[str] = frozenset(
     {
         "pydantic",
+        "ml_switcheroo_types",
         "ml_switcheroo_ir",
         "ml_switcheroo_compiler",
         "zero_pax",

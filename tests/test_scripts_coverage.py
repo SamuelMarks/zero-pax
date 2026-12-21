@@ -68,6 +68,34 @@ def test_check_compliance_v009_envelope_and_hydration_errors(tmp_path: Path) -> 
     ok_res = check_compliance.load_proven_pax_snapshot(real_snap)
     assert isinstance(ok_res, Ok)
 
+    # MaxText v0.2.7 ProvenSnapshot[DeterministicSnapshotPhase] certification & error branches
+    from unittest import mock
+
+    from ml_ecosystem_snapshots import IdentifierValidationFault
+    from ml_switcheroo_types import invalid_one
+
+    real_maxtext = check_compliance._find_snapshot_path(
+        filename=check_compliance.MAXTEXT_SNAPSHOT_FILENAME
+    )
+    assert real_maxtext is not None
+    maxtext_ok = check_compliance.load_proven_maxtext_snapshot(real_maxtext)
+    assert isinstance(maxtext_ok, Ok)
+
+    assert isinstance(
+        check_compliance.load_proven_maxtext_snapshot(tmp_path / "missing_maxtext.json"),
+        Err,
+    )
+    with mock.patch(
+        "scripts.check_compliance.upgrade_to_deterministic",
+        side_effect=lambda _h: invalid_one(
+            IdentifierValidationFault(field="det", raw_value="", reason="non_deterministic")
+        ),
+    ):
+        assert isinstance(check_compliance.load_proven_maxtext_snapshot(real_maxtext), Err)
+
+    assert check_compliance.main(cache_root=tmp_path) == 1
+    assert check_compliance.main(maxtext_snapshot_path=bad_env) == 1
+
     # Non-envelope synthetic snapshot with args/kwargs param and non-mapping entry in neural list
     synth_snap = tmp_path / "synth.json"
     synth_snap.write_text(
@@ -142,6 +170,9 @@ def test_lint_typing_and_hacks_all_ast_and_comment_branches() -> None:
     assert any("Variadic '*args'" in e for e in a_errs)
     assert any("Keyword '**kwargs'" in e for e in a_errs)
     assert any(".__len__()" in e for e in a_errs)
+
+    eval_builtin_errs = lint_typing_and_hacks.check_ast(ast.parse("z = eval('1')\n"), src_path)
+    assert any("Forbidden identifier 'eval'" in e for e in eval_builtin_errs)
 
 
 def test_check_function_coverage_pass_and_failure_branches(tmp_path: Path) -> None:

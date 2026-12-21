@@ -383,7 +383,10 @@ def test_dialect_contract_laws_and_error_branches() -> None:
     assert fallback_comp.shape == (1,)
 
     # Device codec error branch for negative ordinal
-    assert isinstance(ZERO_PAX_DEVICE_CODEC.decode(CompilerDevice("cpu", -1)), Err)
+    from ml_switcheroo_types import DeviceType
+
+    neg_dev = CompilerDevice.model_construct(device_type=DeviceType.CPU, index=-1)
+    assert isinstance(ZERO_PAX_DEVICE_CODEC.decode(neg_dev), Err)
 
     # RNG witness error branches
     bad_key = JaxArray(compiler_array([1, 2, 3], dtype=CompilerDType.int32))
@@ -650,3 +653,183 @@ def test_tensor_core_jax_compiler_bridges_and_high_rank_unflatten() -> None:
     assert not isinstance(stacked_no_pad, tuple) and stacked_no_pad.shape == (1, 2, 4)
     rvq_custom_stack = RandomVectorQuantizer(stacking_tpl=Identity())(_tensor_ops.ones((1, 4, 2)))
     assert rvq_custom_stack[0].shape == (1, 4, 2)
+
+
+def test_wave09_tier0_witnesses_and_sharding_lattice_laws() -> None:
+    """Verify Wave 09 Tier-0 `ml_switcheroo_types` witnesses (`FLOAT_ORD`, `tuple_ord`, `SHARDING_LATTICE`, `ValidatedShape`)."""
+    import ml_switcheroo_types as tier0
+
+    from zero_pax import types as pax_types
+    from zero_pax._algebra import (
+        AXIS_NAME_EQ,
+        AXIS_NAME_HASH,
+        AXIS_NAME_ORD,
+        CANONICAL_AXIS_INDEX_EQ,
+        CANONICAL_AXIS_INDEX_HASH,
+        CANONICAL_AXIS_INDEX_ORD,
+        FLOAT_EQ,
+        FLOAT_HASH,
+        FLOAT_ORD,
+        INT_ORD,
+        NON_NEGATIVE_FLOAT_EQ,
+        NON_NEGATIVE_FLOAT_HASH,
+        NON_NEGATIVE_FLOAT_ORD,
+        NON_NEGATIVE_INT_EQ,
+        NON_NEGATIVE_INT_HASH,
+        NON_NEGATIVE_INT_ORD,
+        POSITIVE_INT_EQ,
+        POSITIVE_INT_HASH,
+        POSITIVE_INT_ORD,
+        SEED_U32_EQ,
+        SEED_U32_HASH,
+        SEED_U32_ORD,
+        SHARDING_EQ,
+        SHARDING_HASH,
+        SHARDING_LATTICE,
+        SHARDING_MONOID,
+        SHARDING_PRETTY,
+        TREE_DEF_EQ,
+        TREE_DEF_HASH,
+        TREE_DEF_PRETTY,
+        UNIT_INTERVAL_FLOAT_EQ,
+        UNIT_INTERVAL_FLOAT_HASH,
+        UNIT_INTERVAL_FLOAT_ORD,
+        VALIDATED_SHAPE_MONOID,
+        ZERO_PAX_CONV_KERNEL_LAYOUT,
+        ZERO_PAX_SPATIAL_LAYOUT,
+        ZERO_PAX_STATE_PARADIGM,
+        AxisName,
+        CanonicalAxisIndex,
+        ConvKernelLayout,
+        Device,
+        DeviceType,
+        DType,
+        LogicalAxis,
+        LogicalMesh,
+        NonNegativeFloat,
+        NonNegativeInt,
+        OpSchema,
+        PartitionSpec,
+        PositiveInt,
+        PyTreeNodeTypeclass,
+        SeedU32,
+        ShardingLatticeElem,
+        SpatialLayout,
+        StateParadigm,
+        TreeDef,
+        UnitIntervalFloat,
+        ValidatedShape,
+        parse_canonical_axis,
+        parse_mesh_axis_name,
+        parse_non_negative_float,
+        parse_non_negative_int,
+        parse_positive_int,
+        parse_seed_u32,
+        parse_unit_interval_float,
+        tuple_eq,
+        tuple_hash_witness,
+        tuple_ord,
+        validate_concrete_shape,
+    )
+
+    # 1. Tier-0 class identity equivalence (no adapter copies)
+    assert DType is tier0.DType and pax_types.CompilerDType is tier0.DType
+    assert Device is tier0.Device and pax_types.Device is tier0.Device
+    assert TreeDef is tier0.TreeDef and pax_types.TreeDef is tier0.TreeDef
+    assert PyTreeNodeTypeclass is tier0.PyTreeNodeTypeclass
+    assert OpSchema is tier0.OpSchema and pax_types.OpSchema is tier0.OpSchema
+    assert LogicalAxis is tier0.LogicalAxis and LogicalMesh is tier0.LogicalMesh
+    assert PartitionSpec is tier0.PartitionSpec
+    assert ShardingLatticeElem is tier0.ShardingLatticeElem
+    assert SHARDING_LATTICE is tier0.SHARDING_LATTICE
+    assert SpatialLayout is tier0.SpatialLayout and ZERO_PAX_SPATIAL_LAYOUT is SpatialLayout.NHWC
+    assert ConvKernelLayout is tier0.ConvKernelLayout
+    assert ZERO_PAX_CONV_KERNEL_LAYOUT is ConvKernelLayout.HWIO
+    assert StateParadigm is tier0.StateParadigm
+    assert ZERO_PAX_STATE_PARADIGM is StateParadigm.PURE_PYTREE
+
+    # 2. FLOAT_EQ, FLOAT_ORD, FLOAT_HASH & tuple_eq, tuple_ord, tuple_hash_witness
+    assert FLOAT_EQ.eq(float("nan"), float("nan")) is True
+    assert FLOAT_ORD.compare(-1.5, 2.5) is Ordering.LT
+    assert FLOAT_ORD.compare(2.5, -1.5) is Ordering.GT
+    assert FLOAT_ORD.compare(0.5, 0.5) is Ordering.EQ
+    assert FLOAT_HASH.hash_value(0.0) == FLOAT_HASH.hash_value(-0.0)
+
+    int_tup_ord = tuple_ord(INT_ORD)
+    int_tup_eq = tuple_eq(INT_ORD.eq_witness)
+    int_tup_hash = tuple_hash_witness(tier0.INT_HASH)
+    assert int_tup_eq.eq((1, 2), (1, 2)) is True
+    assert int_tup_eq.eq((1, 2), (1, 3)) is False
+    assert int_tup_ord.compare((1, 2), (1, 3)) is Ordering.LT
+    assert int_tup_ord.compare((2, 0), (1, 9)) is Ordering.GT
+    assert int_tup_hash.hash_value((1, 2)) == int_tup_hash.hash_value((1, 2))
+
+    # 3. Refined Tier-0 scalar & shape witnesses
+    p_res = parse_positive_int(4)
+    nn_res = parse_non_negative_int(0)
+    ca_res = parse_canonical_axis(-1, 3)
+    nnf_res = parse_non_negative_float(1.25)
+    uif_res = parse_unit_interval_float(0.75)
+    seed_res = parse_seed_u32(42)
+    ax_res = parse_mesh_axis_name("data")
+    assert (
+        isinstance(p_res, Ok)
+        and isinstance(nn_res, Ok)
+        and isinstance(ca_res, Ok)
+        and isinstance(nnf_res, Ok)
+        and isinstance(uif_res, Ok)
+        and isinstance(seed_res, Ok)
+        and isinstance(ax_res, Ok)
+    )
+    pos_v: PositiveInt = p_res.value
+    nn_v: NonNegativeInt = nn_res.value
+    ca_v: CanonicalAxisIndex = ca_res.value
+    nnf_v: NonNegativeFloat = nnf_res.value
+    uif_v: UnitIntervalFloat = uif_res.value
+    seed_v: SeedU32 = seed_res.value
+    ax_v: AxisName = ax_res.value
+
+    assert (
+        POSITIVE_INT_EQ.eq(pos_v, pos_v) and POSITIVE_INT_ORD.compare(pos_v, pos_v) is Ordering.EQ
+    )
+    assert isinstance(POSITIVE_INT_HASH.hash_value(pos_v), int)
+    assert (
+        NON_NEGATIVE_INT_EQ.eq(nn_v, nn_v)
+        and NON_NEGATIVE_INT_ORD.compare(nn_v, nn_v) is Ordering.EQ
+    )
+    assert isinstance(NON_NEGATIVE_INT_HASH.hash_value(nn_v), int)
+    assert CANONICAL_AXIS_INDEX_EQ.eq(ca_v, ca_v) and int(ca_v) == 2
+    assert CANONICAL_AXIS_INDEX_ORD.compare(ca_v, ca_v) is Ordering.EQ
+    assert isinstance(CANONICAL_AXIS_INDEX_HASH.hash_value(ca_v), int)
+    assert NON_NEGATIVE_FLOAT_EQ.eq(nnf_v, nnf_v)
+    assert NON_NEGATIVE_FLOAT_ORD.compare(nnf_v, nnf_v) is Ordering.EQ
+    assert isinstance(NON_NEGATIVE_FLOAT_HASH.hash_value(nnf_v), int)
+    assert UNIT_INTERVAL_FLOAT_EQ.eq(uif_v, uif_v)
+    assert UNIT_INTERVAL_FLOAT_ORD.compare(uif_v, uif_v) is Ordering.EQ
+    assert isinstance(UNIT_INTERVAL_FLOAT_HASH.hash_value(uif_v), int)
+    assert SEED_U32_EQ.eq(seed_v, seed_v) and SEED_U32_ORD.compare(seed_v, seed_v) is Ordering.EQ
+    assert isinstance(SEED_U32_HASH.hash_value(seed_v), int)
+    assert AXIS_NAME_EQ.eq(ax_v, ax_v) and AXIS_NAME_ORD.compare(ax_v, ax_v) is Ordering.EQ
+    assert isinstance(AXIS_NAME_HASH.hash_value(ax_v), int)
+
+    vs_res = validate_concrete_shape((2, 4))
+    assert isinstance(vs_res, Valid)
+    vs_a: ValidatedShape = vs_res.value
+    vs_comb = VALIDATED_SHAPE_MONOID.semigroup.combine(vs_a, VALIDATED_SHAPE_MONOID.empty())
+    assert VALIDATED_SHAPE_EQ.eq(vs_comb, vs_a)
+
+    # 4. SHARDING_LATTICE, Device, and TreeDef laws
+    s_bot = ShardingLatticeElem.bottom()
+    s_data = ShardingLatticeElem.from_axes(("data", None))
+    s_model = ShardingLatticeElem.from_axes((None, "model"))
+    s_joined = SHARDING_LATTICE.join(s_data, s_model)
+    assert SHARDING_EQ.eq(SHARDING_LATTICE.join(s_bot, s_data), s_data)
+    assert SHARDING_EQ.eq(SHARDING_MONOID.semigroup.combine(s_data, s_model), s_joined)
+    assert isinstance(SHARDING_HASH.hash_value(s_joined), int)
+    assert len(SHARDING_PRETTY.render(s_joined)) > 0
+
+    dev_cpu = Device(device_type=DeviceType.CPU, index=0)
+    assert dev_cpu.device_type is DeviceType.CPU and dev_cpu.index == 0
+    td_leaf = TreeDef(node_type=type(None))
+    assert TREE_DEF_EQ.eq(td_leaf, td_leaf) and isinstance(TREE_DEF_HASH.hash_value(td_leaf), int)
+    assert len(TREE_DEF_PRETTY.render(td_leaf)) > 0

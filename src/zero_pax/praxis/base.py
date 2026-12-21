@@ -6,7 +6,7 @@ import contextlib
 import inspect
 from collections.abc import Iterator, Sequence
 from contextvars import ContextVar
-from typing import Literal, Protocol, TypeAlias, runtime_checkable
+from typing import Literal, Protocol, TypeAlias, TypeVar, runtime_checkable
 
 from ml_switcheroo_ir import AttributeValue
 from pydantic import BaseModel, ConfigDict, Field, PrivateAttr
@@ -32,6 +32,8 @@ _FUNCTIONAL_BUFFER_SINK: ContextVar[dict[int, dict[str, Tensor]] | None] = Conte
     "zero_pax_functional_buffer_sink",
     default=None,
 )
+_SelfLayerT = TypeVar("_SelfLayerT", bound="BasePraxisLayer")
+_LayerT = TypeVar("_LayerT", bound="BasePraxisLayer")
 
 
 @contextlib.contextmanager
@@ -66,9 +68,10 @@ class BasePraxisLayer(BaseModel):
         activation_split_dims_mapping: Activation sharding specification.
         parent: Optional parent layer in the module hierarchy.
         name: Optional instance name of the layer.
+        eval_mode: Whether evaluation/inference mode is active on this layer and its sublayers.
         params: Dictionary of trainable `BaseParameter` instances on this layer.
         non_trainable_buffers: Dictionary of non-trainable mutable state buffers on this layer.
-        sublayers: Dictionary of instantiated child `CallableLayer` instances keyed by name.
+        sublayers: Dictionary of instantiated child `BasePraxisLayer` or `StrictCallableLayerProtocol` instances keyed by name.
         _is_setup: Private boolean tracking whether `setup()` has been invoked on this instance.
     """
 
@@ -87,12 +90,45 @@ class BasePraxisLayer(BaseModel):
     activation_split_dims_mapping: ActivationSharding | None = Field(
         default_factory=ActivationSharding
     )
-    parent: BasePraxisLayer | None = None
+    parent: BasePraxisLayer | None = Field(default=None, repr=False)
     name: str | None = None
+    eval_mode: bool = False
     params: dict[str, BaseParameter] = Field(default_factory=dict, exclude=True)
     non_trainable_buffers: dict[str, BaseParameter] = Field(default_factory=dict, exclude=True)
-    sublayers: dict[str, CallableLayer] = Field(default_factory=dict, exclude=True)
+    sublayers: dict[str, BasePraxisLayer | StrictCallableLayerProtocol] = Field(
+        default_factory=dict,
+        exclude=True,
+    )
     _is_setup: bool = PrivateAttr(default=False)
+
+    def model_post_init(self, context: dict[str, str] | None, /) -> None:
+        """Run eager `setup()` and synchronize declared child sublayers on layer construction.
+
+        Args:
+            context: Optional Pydantic validation context mapping.
+        """
+        _ = context
+        self._ensure_setup()
+
+    def _propagate_child_variables(self, child: BasePraxisLayer, fallback_scope: str) -> None:
+        """Propagate `child.params` and `child.non_trainable_buffers` into `self` under `child.name`.
+
+        Args:
+            child: Linked child `BasePraxisLayer` instance.
+            fallback_scope: Fallback scope key when `child.name` is empty.
+        """
+        if self.eval_mode and not child.eval_mode:
+            child.set_eval_mode(True)
+        scope = child.name if child.name else fallback_scope
+        prefix = f"{scope}/" if scope else ""
+        for p_name, p_val in list(child.params.items()):
+            scoped = f"{prefix}{p_name}"
+            if scoped not in self.params:
+                self.register_parameter(scoped, p_val())
+        for b_name, b_val in list(child.non_trainable_buffers.items()):
+            scoped_b = f"{prefix}{b_name}"
+            if scoped_b not in self.non_trainable_buffers:
+                self.register_buffer(scoped_b, b_val())
 
     def _link_declared_child(self, child_key: str, child: BasePraxisLayer) -> None:
         """Parent-link and setup a declared `BasePraxisLayer` field into `self.sublayers`.
@@ -107,15 +143,7 @@ class BasePraxisLayer(BaseModel):
                 child.name = child_key
             self.sublayers[child_key] = child
         child._ensure_setup()
-        prefix = f"{child.name}/" if child.name else ""
-        for p_name, p_val in list(child.params.items()):
-            scoped = f"{prefix}{p_name}"
-            if scoped not in self.params:
-                self.register_parameter(scoped, p_val())
-        for b_name, b_val in list(child.non_trainable_buffers.items()):
-            scoped_b = f"{prefix}{b_name}"
-            if scoped_b not in self.non_trainable_buffers:
-                self.register_buffer(scoped_b, b_val())
+        self._propagate_child_variables(child, child_key)
 
     def _sync_declared_sublayers(self) -> None:
         """Discover non-template `BasePraxisLayer` fields (and sequences thereof) and register them in `self.sublayers`."""
@@ -135,11 +163,12 @@ class BasePraxisLayer(BaseModel):
                         self._link_declared_child(f"{field_name}_{idx}", item)
 
     def _ensure_setup(self) -> None:
-        """Invoke `self.setup()` once and synchronize declared child layers prior to resolution."""
+        """Invoke `self.setup()` once in eager scope and synchronize declared child layers."""
         if not self._is_setup:
             self._is_setup = True
-            self.setup()
-            self._sync_declared_sublayers()
+            with _ops.eager_execution_scope():
+                self.setup()
+                self._sync_declared_sublayers()
 
     def _build_ir_metadata(self) -> dict[str, AttributeValue]:
         """Collect sharding, mesh, and regularization metadata for IR node annotations.
@@ -384,13 +413,70 @@ class BasePraxisLayer(BaseModel):
                         )
         return self.create_buffer(name, shape, init=init)
 
+    def register_sublayer(self, name: str, layer: _LayerT) -> _LayerT:
+        """Register, parent-link, and synchronize a typed child `BasePraxisLayer` under `self.sublayers[name]`.
+
+        Args:
+            name: Sub-layer registration name.
+            layer: Concrete `BasePraxisLayer` subclass instance to register.
+
+        Returns:
+            Registered `layer` instance with preserved static type `_LayerT`.
+        """
+        layer.parent = self
+        if layer.name is None:
+            layer.name = name
+        if layer.dtype == "float32" and self.dtype != "float32":
+            layer.dtype = self.dtype
+        if layer.fprop_dtype is None and self.fprop_dtype is not None:
+            layer.fprop_dtype = self.fprop_dtype
+        self.sublayers[name] = layer
+        layer._ensure_setup()
+        self._propagate_child_variables(layer, name)
+        return layer
+
+    def set_eval_mode(self: _SelfLayerT, enabled: bool = True) -> _SelfLayerT:
+        """Recursively set `eval_mode = enabled` across `self` and all child `BasePraxisLayer` sublayers.
+
+        Args:
+            enabled: Whether evaluation mode should be enabled (`True`) or disabled (`False`).
+
+        Returns:
+            `self` for fluent method chaining.
+        """
+        self._ensure_setup()
+        self.eval_mode = bool(enabled)
+        for sub in self.sublayers.values():
+            if isinstance(sub, BasePraxisLayer):
+                sub.set_eval_mode(enabled)
+        return self
+
+    def eval(self: _SelfLayerT) -> _SelfLayerT:
+        """Switch `self` and all nested `sublayers` into evaluation mode (`eval_mode=True`).
+
+        Returns:
+            `self` in evaluation mode.
+        """
+        return self.set_eval_mode(True)
+
+    def train(self: _SelfLayerT, mode: bool = True) -> _SelfLayerT:
+        """Switch `self` and all nested `sublayers` into training mode (`mode=True`) or eval mode (`mode=False`).
+
+        Args:
+            mode: Whether training mode is active (`True` sets `eval_mode=False`).
+
+        Returns:
+            `self` in the requested mode.
+        """
+        return self.set_eval_mode(not mode)
+
     def get_sublayer(
         self,
         name: str,
         tpl: LayerTpl,
         default: BasePraxisLayer | StrictCallableLayerProtocol,
     ) -> BasePraxisLayer | StrictCallableLayerProtocol:
-        """Resolve and parent-link a named sub-layer in `self.sublayers`.
+        """Resolve, cache, and parent-link a named sub-layer in `self.sublayers`.
 
         Args:
             name: Sub-layer scope name.
@@ -398,10 +484,14 @@ class BasePraxisLayer(BaseModel):
             default: Default callable layer when `tpl` is `None`.
 
         Returns:
-            Resolved and parent-linked `BasePraxisLayer` or `StrictCallableLayerProtocol`.
+            Cached or newly resolved and parent-linked `BasePraxisLayer` or `StrictCallableLayerProtocol`.
         """
         self._ensure_setup()
+        if name in self.sublayers:
+            return self.sublayers[name]
         resolved = instantiate_layer(tpl, default, parent=self, name=name)
+        if isinstance(resolved, BasePraxisLayer):
+            return self.register_sublayer(name, resolved)
         self.sublayers[name] = resolved
         return resolved
 
@@ -588,6 +678,14 @@ def instantiate_layer(
         raw = tpl
 
     if isinstance(raw, BasePraxisLayer):
+        if (
+            parent is not None
+            and raw.parent is not None
+            and (raw.parent is not parent or raw.name != name)
+        ):
+            raw = raw.model_copy(deep=True)
+            raw.parent = None
+            raw.name = None
         if parent is not None:
             if raw.parent is None:
                 raw.parent = parent
@@ -595,6 +693,8 @@ def instantiate_layer(
                 raw.dtype = parent.dtype
             if raw.fprop_dtype is None and parent.fprop_dtype is not None:
                 raw.fprop_dtype = parent.fprop_dtype
+            if parent.eval_mode and not raw.eval_mode:
+                raw.set_eval_mode(True)
         if name is not None and raw.name is None:
             raw.name = name
         return raw

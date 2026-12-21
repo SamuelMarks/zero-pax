@@ -771,6 +771,7 @@ class Dropout(BasePraxisLayer):
         noise_shape: Optional broadcast shape for the dropout mask.
         noise_shape_broadcast_dims: Optional sequence of dimensions along which mask is broadcast.
         dropout_at_eval: Whether dropout remains active during evaluation.
+        force_eval_mode: Whether to force evaluation mode and bypass dropout unless `dropout_at_eval` is True.
         transpose_qk: Whether query-key axes are transposed for attention dropout.
     """
 
@@ -778,6 +779,7 @@ class Dropout(BasePraxisLayer):
     noise_shape: Sequence[int] | None = None
     noise_shape_broadcast_dims: Sequence[int] | None = None
     dropout_at_eval: bool = False
+    force_eval_mode: bool = False
     transpose_qk: bool | None = False
 
     def __call__(
@@ -799,6 +801,8 @@ class Dropout(BasePraxisLayer):
             Dropped-out `Tensor`.
         """
         x = self._to_tensor(inputs)
+        if (self.eval_mode or self.force_eval_mode) and not self.dropout_at_eval:
+            return x
         if self.keep_prob <= 0.0:
             return _ops.zeros_like(x)
         if self.keep_prob >= 1.0 and mask is None:

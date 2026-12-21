@@ -309,10 +309,7 @@ class PaxLearner:
             opt_state,
             params_dict,
         )
-        applied_raw = zero_optax.apply_updates(params_dict, updates)
-        applied_map: Mapping[str, JaxPyTree] = (
-            applied_raw if isinstance(applied_raw, Mapping) else params_dict
-        )
+        applied_map: dict[str, JaxArray] = zero_optax.apply_updates(params_dict, updates)
         new_vars: dict[str, JaxArray] = {}
         for k, v in applied_map.items():
             ks = str(k)

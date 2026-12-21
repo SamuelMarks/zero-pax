@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
+import pytest
 import zero_chex
+from ml_switcheroo_compiler import FrozenTensorArchive
 from ml_switcheroo_compiler.contracts import (
     TensorTree,
     trace_functionalized_module_to_proven_graph,
@@ -27,12 +29,16 @@ from zero_jax import numpy as jnp
 from zero_jax import random as jax_random
 from zero_jax.api._graph_eval import canonicalize_graph_for_onnx, evaluate_jax_graph
 
-from zero_pax import Tensor, _ops, _tensor_core
+import zero_pax
+from zero_pax import Tensor, _ops, _tensor_core, ops
 from zero_pax._algebra import (
     ZERO_PAX_DIALECT_CONTRACT,
     ZERO_PAX_TENSOR_ISO,
     PurePaxLayerModule,
+    ZeroPaxKeyError,
+    ZeroPaxValueError,
     functionalize_pax_module,
+    hydrate_pax_layer_from_archive,
     verify_zero_pax_dialect_contract,
 )
 from zero_pax._tensor_core import NestedSequence
@@ -49,16 +55,21 @@ from zero_pax.paxml import (
     train_step,
 )
 from zero_pax.paxml.train_states import _coerce_state_dict_tree
-from zero_pax.praxis.base import BasePraxisLayer
+from zero_pax.praxis.base import BasePraxisLayer, LayerTpl
 from zero_pax.praxis.layers import (
     GELU,
+    AttentionProjection,
     BatchNorm,
+    Bias,
     Conv2D,
     DotProductAttention,
+    Dropout,
     Embedding,
     FeedForward,
     GlobalPooling,
     GroupedQueryAttention,
+    GroupNorm,
+    Identity,
     LayerNorm,
     Linear,
     MLPBlock,
@@ -1078,3 +1089,481 @@ def test_wave4b_complete_compiler_ops_and_dialect_branch_coverage() -> None:
     assert isinstance(blk_fn.reconstruct(blk_fn.trainable_params, [ct_leaf]), Err)
     rec_ok = blk_fn.reconstruct(blk_fn.trainable_params, blk_fn.non_trainable_buffers)
     assert isinstance(rec_ok, Ok)
+
+
+class _EagerRegisteredCnnGqaModel(BasePraxisLayer):
+    """Composite model registering child Praxis layers in `setup()` via `register_sublayer` without warmup calls."""
+
+    def setup(self) -> None:
+        """Register `Conv2D`, `BatchNorm(direct_scale=True)`, `Dropout`, `GroupedQueryAttention`, and `Linear`."""
+        _ = self.register_sublayer(
+            "conv",
+            Conv2D(
+                filter_shape=(2, 2, 1, 4),
+                filter_stride=(1, 1),
+                padding="SAME",
+                bias=True,
+                params_init=WeightInit(method="xavier", seed=3),
+            ),
+        )
+        _ = self.register_sublayer("bn", BatchNorm(dim=4, epsilon=1e-5, direct_scale=True))
+        _ = self.register_sublayer("drop", Dropout(keep_prob=0.5))
+        _ = self.register_sublayer(
+            "gqa",
+            GroupedQueryAttention(
+                input_dim=4,
+                num_heads=2,
+                num_kv_heads=1,
+                dim_per_head=2,
+                use_bias=False,
+                use_qk_norm=True,
+                qk_norm_epsilon=1e-6,
+                qk_direct_scale=True,
+                use_rotary_position_emb=True,
+                rope_theta=10000.0,
+                is_causal=True,
+                params_init=WeightInit(method="xavier", seed=5),
+            ),
+        )
+        _ = self.register_sublayer(
+            "head",
+            Linear(
+                input_dims=4,
+                output_dims=2,
+                params_init=WeightInit(method="xavier", seed=7),
+            ),
+        )
+
+    def __call__(
+        self,
+        inputs: TensorOrScalar,
+        *args: TensorOrScalar,
+        **kwargs: TensorOrScalar,
+    ) -> Tensor:
+        """Run NHWC conv -> BN -> ReLU -> reshape seq -> causal QK-norm GQA -> head -> scalar mean energy.
+
+        Args:
+            inputs: NHWC tensor of shape `[B, 2, 2, 1]`.
+            *args: Unused additional positional arguments.
+            **kwargs: Unused additional keyword arguments.
+
+        Returns:
+            Scalar `Tensor` objective.
+        """
+        _ = (args, kwargs)
+        x = self._to_tensor(inputs)
+        conv = self.sublayers["conv"]
+        bn = self.sublayers["bn"]
+        drop = self.sublayers["drop"]
+        gqa = self.sublayers["gqa"]
+        head = self.sublayers["head"]
+        h = ops.relu(bn(conv(x)))
+        h = drop(h)
+        seq = ops.reshape(h, (x.shape[0], 4, 4))
+        attended = seq + gqa(seq)
+        logits = head(attended)
+        return ops.mean(logits * logits)
+
+
+def test_wave4b_get_sublayer_caching_eager_setup_eval_mode_and_hydration() -> None:
+    """Verify `get_sublayer` caching, eager `setup()`, `register_sublayer`, `set_eval_mode`, and archive hydration."""
+    # 1. Eager setup allocates params, buffers, and sublayers BEFORE any forward pass
+    model = _EagerRegisteredCnnGqaModel()
+    assert "conv/w" in model.params and "conv/b" in model.params
+    assert "bn/gamma" in model.params and "bn/beta" in model.params
+    assert "bn/moving_mean" in model.non_trainable_buffers
+    assert "bn/moving_variance" in model.non_trainable_buffers
+    assert "gqa/w_q" in model.params and "gqa/q_norm/scale" in model.params
+    assert "gqa/k_norm/scale" in model.params and "head/w" in model.params
+
+    gqa_sub = model.sublayers["gqa"]
+    assert isinstance(gqa_sub, GroupedQueryAttention)
+    assert gqa_sub.sublayers["q_norm"] is not gqa_sub.sublayers["k_norm"]
+
+    # Functionalize and trace AoT ProvenGraph + grad_proven BEFORE any eager warmup call!
+    fn_before_call = ZERO_PAX_DIALECT_CONTRACT.functionalize_module(model)
+    assert isinstance(fn_before_call, Ok)
+    sample_img = zero_pax.asarray(
+        [
+            [[[1.0], [-0.5]], [[0.25], [0.75]]],
+            [[[-0.25], [0.5]], [[1.0], [-0.75]]],
+        ],
+        dtype="float32",
+    )
+    model.eval()
+    _assert_aot_proven_parity_and_grad("EagerSetupHydratedNoWarmup", model, sample_img)
+
+    # 2. Hydrate directly from FrozenTensorArchive (both slash/dot paths and reverse key mapping)
+    archive_entries: dict[str, tuple[float, ...]] = {
+        "conv_w": tuple(0.125 * float(i + 1) for i in range(16)),
+        "conv_b": (0.125, -0.125, 0.25, -0.25),
+        "bn_scale": (1.5, 0.75, 1.25, 0.5),
+        "bn_bias": (0.125, -0.125, 0.25, -0.25),
+        "bn_mean": (0.25, -0.25, 0.5, -0.5),
+        "bn_var": (1.25, 0.75, 1.5, 2.0),
+        "q_scale": (2.0, 0.5),
+        "k_scale": (0.75, 1.75),
+        "head_w": tuple(0.25 * float(i + 1) for i in range(8)),
+        "top_b": (0.5, -0.5),
+    }
+    archive = FrozenTensorArchive.from_dict(archive_entries)
+    fresh_model = _EagerRegisteredCnnGqaModel()
+    fresh_model.register_parameter("top_bias", ops.zeros((2,)))
+    _ = fresh_model.get_sublayer("fn_identity", lambda v: v, Identity())
+    hydrate_pax_layer_from_archive(
+        fresh_model,
+        archive,
+        {
+            "conv/w": "conv_w",
+            "conv.b": "conv_b",
+            "bn/gamma": "bn_scale",
+            "bn.beta": "bn_bias",
+            "bn/moving_mean": "bn_mean",
+            "bn.moving_variance": "bn_var",
+            "gqa/q_norm/scale": "q_scale",
+            "gqa.k_norm.scale": "k_scale",
+            "head_w": "head/w",
+            "top_bias": "top_b",
+        },
+    )
+    assert fresh_model.params["top_bias"]().flat_data == (0.5, -0.5)
+    fresh_gqa = fresh_model.sublayers["gqa"]
+    assert isinstance(fresh_gqa, GroupedQueryAttention)
+    q_norm_before = fresh_gqa.sublayers["q_norm"]
+    k_norm_before = fresh_gqa.sublayers["k_norm"]
+    assert isinstance(q_norm_before, RmsNorm) and isinstance(k_norm_before, RmsNorm)
+    assert q_norm_before.params["scale"]().flat_data == (2.0, 0.5)
+    assert k_norm_before.params["scale"]().flat_data == (0.75, 1.75)
+
+    # 3. Recursive eval_mode propagation to BatchNorm and Dropout + get_sublayer caching persistence
+    fresh_model.set_eval_mode(True)
+    fresh_bn = fresh_model.sublayers["bn"]
+    fresh_drop = fresh_model.sublayers["drop"]
+    assert isinstance(fresh_bn, BatchNorm) and isinstance(fresh_drop, Dropout)
+    assert (fresh_model.eval_mode, fresh_bn.eval_mode, fresh_drop.eval_mode) == (
+        True,
+        True,
+        True,
+    )
+    out_eval_1 = fresh_model(sample_img)
+    out_eval_2 = fresh_model(sample_img)
+    zero_chex.assert_trees_all_close(out_eval_1.to_jax(), out_eval_2.to_jax(), rtol=1e-6, atol=1e-6)
+    # Hydrated moving_mean and q_norm/k_norm sublayers must NOT be overwritten across calls
+    assert fresh_bn.non_trainable_buffers["moving_mean"]().flat_data == (0.25, -0.25, 0.5, -0.5)
+    assert fresh_gqa.sublayers["q_norm"] is q_norm_before
+    assert fresh_gqa.sublayers["k_norm"] is k_norm_before
+    assert q_norm_before.params["scale"]().flat_data == (2.0, 0.5)
+    assert k_norm_before.params["scale"]().flat_data == (0.75, 1.75)
+
+    # Dropout in eval_mode ignores explicit binary drop mask (unless dropout_at_eval=True); train() restores training
+    drop_x = ops.ones((2, 4)) * 2.0
+    drop_mask = ops.asarray([[1.0, 0.0, 1.0, 0.0], [0.0, 1.0, 0.0, 1.0]])
+    zero_chex.assert_trees_all_close(
+        fresh_drop(drop_x, mask=drop_mask).to_jax(), drop_x.to_jax(), rtol=1e-6, atol=1e-6
+    )
+    forced_drop = Dropout(keep_prob=0.5, force_eval_mode=True)
+    zero_chex.assert_trees_all_close(
+        forced_drop(drop_x, mask=drop_mask).to_jax(), drop_x.to_jax(), rtol=1e-6, atol=1e-6
+    )
+
+    fresh_model.train()
+    assert (fresh_model.eval_mode, fresh_bn.eval_mode, fresh_drop.eval_mode) == (
+        False,
+        False,
+        False,
+    )
+    _ = fresh_model(sample_img)
+    assert fresh_bn.non_trainable_buffers["moving_mean"]().flat_data != (0.25, -0.25, 0.5, -0.5)
+    fresh_model.train(False)
+    assert (fresh_model.eval_mode, fresh_bn.eval_mode) == (True, True)
+
+    # 4. Hydration error branches (unknown slot, missing archive key, shape size mismatch) are atomic
+    with pytest.raises(ZeroPaxKeyError):
+        hydrate_pax_layer_from_archive(fresh_model, archive, {"nonexistent/w": "conv_w"})
+    with pytest.raises(ZeroPaxKeyError):
+        hydrate_pax_layer_from_archive(fresh_model, archive, {"conv/w": "missing_archive_entry"})
+    with pytest.raises(ZeroPaxValueError):
+        hydrate_pax_layer_from_archive(fresh_model, archive, {"conv/w": "conv_b"})
+    assert fresh_bn.params["gamma"]().flat_data == (1.5, 0.75, 1.25, 0.5)
+    # Re-registering an already-propagated child sublayer preserves existing scoped params & buffers
+    _ = fresh_model.register_sublayer("bn", fresh_bn)
+
+    # 5. Parent dtype/fprop_dtype/eval_mode inheritance and raw callable caching in get_sublayer
+    pre_eval_parent = BasePraxisLayer(name="pre_eval", eval_mode=True)
+    eval_inherited_bn = pre_eval_parent.register_sublayer("bn_inh", BatchNorm(dim=2))
+    assert (eval_inherited_bn.eval_mode,) == (True,)
+    parent_f64 = BasePraxisLayer(
+        name="p64",
+        dtype="float64",
+        fprop_dtype="float32",
+        eval_mode=True,
+    )
+    named_child = parent_f64.register_sublayer("c_slot", Linear(name="explicit_lin"))
+    assert named_child.dtype == "float64"
+    assert named_child.fprop_dtype == "float32"
+    assert (named_child.eval_mode,) == (True,)
+    assert named_child.name == "explicit_lin"
+    already_set = parent_f64.register_sublayer(
+        "c_kept",
+        Linear(dtype="float16", fprop_dtype="float16", eval_mode=True),
+    )
+    assert already_set.dtype == "float16" and already_set.fprop_dtype == "float16"
+    cached_fn_1 = parent_f64.get_sublayer("raw_fn", lambda v: v, Identity())
+    cached_fn_2 = parent_f64.get_sublayer("raw_fn", lambda v: ops.zeros_like(v), Identity())
+    assert cached_fn_1 is cached_fn_2
+    assert cached_fn_1(ops.ones((2,))).flat_data == (1.0, 1.0)
+    parent_f64.set_eval_mode(False)
+    assert (named_child.eval_mode,) == (False,)
+
+    # Shared instantiated template passed twice to get_sublayer clones distinct child instances
+    shared_rms_inst = RmsNorm(dim=2)
+    gqa_inst_tpl = GroupedQueryAttention(
+        input_dim=4,
+        num_heads=2,
+        num_kv_heads=1,
+        dim_per_head=2,
+        ln_tpl=shared_rms_inst,
+    )
+    assert gqa_inst_tpl.sublayers["q_norm"] is not gqa_inst_tpl.sublayers["k_norm"]
+
+
+def test_wave4b_direct_scale_norms_causal_gqa_public_ops_and_flatten_nested() -> None:
+    """Verify `direct_scale` normalizations, causal GQA/DPA, public `zero_pax.ops`, and `_flatten_nested`."""
+    # 1. BatchNorm / GroupNorm / RmsNorm direct_scale consistency + eager setup option branches
+    x_bn = ops.asarray([[[1.0, 3.0], [3.0, 5.0]], [[5.0, 7.0], [7.0, 9.0]]], dtype="float32")
+    bn_direct = BatchNorm(dim=2, epsilon=1e-5, direct_scale=True, eval_mode=True)
+    assert bn_direct.params["gamma"]().flat_data == (1.0, 1.0)
+    bn_direct.register_parameter("gamma", ops.asarray([2.0, 0.5], dtype="float32"))
+    bn_direct.register_parameter("beta", ops.asarray([0.25, -0.25], dtype="float32"))
+    bn_direct.register_buffer("moving_mean", ops.asarray([1.0, 3.0], dtype="float32"))
+    bn_direct.register_buffer("moving_variance", ops.asarray([4.0, 16.0], dtype="float32"))
+    out_bn_direct = bn_direct(x_bn)
+    expected_bn = (x_bn - ops.asarray([1.0, 3.0])) * (
+        ops.asarray([2.0, 0.5]) / ops.sqrt(ops.asarray([4.0, 16.0]) + 1e-5)
+    ) + ops.asarray([0.25, -0.25])
+    zero_chex.assert_trees_all_close(
+        out_bn_direct.to_jax(), expected_bn.to_jax(), rtol=1e-5, atol=1e-5
+    )
+
+    bn_custom_gamma = BatchNorm(dim=2, gamma_init=WeightInit(method="constant", scale=0.25))
+    assert bn_custom_gamma.params["gamma"]().flat_data == (0.25, 0.25)
+
+    gn_direct = GroupNorm(dim=4, num_groups=2, epsilon=1e-5, direct_scale=True)
+    assert gn_direct.params["scale"]().flat_data == (1.0, 1.0, 1.0, 1.0)
+    gn_direct.register_parameter("scale", ops.asarray([2.0, 2.0, 0.5, 0.5], dtype="float32"))
+    x_gn = ops.asarray([[[[1.0, 3.0, 2.0, 6.0], [3.0, 5.0, 4.0, 8.0]]]], dtype="float32")
+    gn_noscale = GroupNorm(dim=4, num_groups=2, epsilon=1e-5, use_scale=False, use_bias=False)
+    assert gn_noscale.params == {}
+    base_gn_out = gn_noscale(x_gn)
+    zero_chex.assert_trees_all_close(
+        gn_direct(x_gn).to_jax(),
+        (base_gn_out * ops.asarray([2.0, 2.0, 0.5, 0.5])).to_jax(),
+        rtol=1e-5,
+        atol=1e-5,
+    )
+
+    ln_noscale = LayerNorm(dim=4, use_scale=False, use_bias=False)
+    assert ln_noscale.params == {}
+    assert LayerNorm().params == {} and RmsNorm().params == {}
+    assert DotProductAttention().params == {} and TrainablePositionalEmbedding().params == {}
+    rms_true = RmsNorm(dim=2, direct_scale=True)
+    rms_false = RmsNorm(dim=2, direct_scale=False)
+    assert rms_true.params["scale"]().flat_data == (1.0, 1.0)
+    assert rms_false.params["scale"]().flat_data == (0.0, 0.0)
+    x_rms = ops.asarray([[3.0, 4.0]], dtype="float32")
+    zero_chex.assert_trees_all_close(
+        rms_true(x_rms).to_jax(), rms_false(x_rms).to_jax(), rtol=1e-6, atol=1e-6
+    )
+
+    # Eager setup option branches on Bias, Conv2D, Embedding, TrainablePositionalEmbedding, DPA, GQA
+    b_const = Bias(dims=2, bias_init=0.5)
+    b_winit = Bias(dims=2, bias_init=WeightInit(method="ones", scale=1.5))
+    assert b_const.params["b"]().flat_data == (0.5, 0.5)
+    assert b_winit.params["b"]().flat_data == (1.5, 1.5)
+    conv_full = Conv2D(
+        filter_shape=(1, 1, 2, 2),
+        bias=True,
+        weight_norm_tpl=Identity(),
+        einsum_tpl=Identity(),
+    )
+    assert "w" in conv_full.params and "b" in conv_full.params
+    assert "weight_norm" in conv_full.sublayers and "einsum" in conv_full.sublayers
+    emb_mm = Embedding(num_classes=4, input_dims=2, lookup_style="matmul")
+    emb_al = Embedding(
+        num_classes=4, input_dims=2, lookup_style="index", array_lookup_tpl=Identity()
+    )
+    tpe_eager = TrainablePositionalEmbedding(max_seq_length=6, embedding_dims=2)
+    assert "einsum" in emb_mm.sublayers and "array_lookup" in emb_al.sublayers
+    assert tpe_eager.params["w"]().shape == (6, 2)
+
+    dpa_comb = DotProductAttention(
+        input_dim=4,
+        hidden_dim=4,
+        num_heads=2,
+        combine_qkv=True,
+        is_causal=True,
+        ln_tpl=LayerNorm(dim=2),
+        internal_gshard_gaussian_init=True,
+        decoding_maybe_shard_projections=True,
+    )
+    assert "combined_qkv" in dpa_comb.sublayers and "qk_ln" in dpa_comb.sublayers
+    gqa_proj_bias = GroupedQueryAttention(
+        input_dim=4,
+        hidden_dim=4,
+        num_heads=2,
+        num_kv_heads=1,
+        use_bias=True,
+        proj_tpl=PaxConfig_gqa_proj(),
+    )
+    assert "q_proj" in gqa_proj_bias.sublayers and "b_o" in gqa_proj_bias.params
+    gqa_proj_nobias = GroupedQueryAttention(
+        input_dim=4,
+        num_heads=2,
+        use_bias=False,
+        proj_tpl=PaxConfig_gqa_proj(),
+    )
+    assert "b_o" not in gqa_proj_nobias.params
+    gqa_unconfigured = GroupedQueryAttention(use_qk_norm=True)
+    assert gqa_unconfigured.params == {}
+    assert gqa_unconfigured(ops.ones((1, 3, 4))).shape == (1, 3, 4)
+    gqa_h_only = GroupedQueryAttention(num_heads=2, dim_per_head=2, use_qk_norm=True)
+    assert "q_norm" in gqa_h_only.sublayers and "k_norm" in gqa_h_only.sublayers
+
+    # 2. Causal lower-triangular masking & contiguous KV group repetition in GroupedQueryAttention & DPA
+    gqa_causal = GroupedQueryAttention(
+        input_dim=4,
+        num_heads=4,
+        num_kv_heads=2,
+        dim_per_head=2,
+        use_bias=False,
+        use_qk_norm=True,
+        qk_norm_epsilon=1e-5,
+        qk_direct_scale=False,
+        is_causal=True,
+        params_init=WeightInit(method="xavier", seed=19),
+    )
+    q_norm_c = gqa_causal.sublayers["q_norm"]
+    assert isinstance(q_norm_c, RmsNorm)
+    assert q_norm_c.epsilon == 1e-5 and q_norm_c.direct_scale is False
+    seq_a = ops.asarray(
+        [[[0.2, -0.4, 0.6, 0.1], [0.5, 0.3, -0.2, 0.8], [0.9, -0.7, 0.4, -0.3]]],
+        dtype="float32",
+    )
+    seq_b = ops.asarray(
+        [[[0.2, -0.4, 0.6, 0.1], [0.5, 0.3, -0.2, 0.8], [-5.0, 9.0, -3.0, 7.0]]],
+        dtype="float32",
+    )
+    out_ca = gqa_causal(seq_a)
+    out_cb = gqa_causal(seq_b)
+    # Causal invariance: modifying token index 2 cannot alter outputs at positions 0 or 1
+    zero_chex.assert_trees_all_close(
+        out_ca[:, :2, :].to_jax(), out_cb[:, :2, :].to_jax(), rtol=1e-6, atol=1e-6
+    )
+    assert out_ca[:, 2, :].flat_data != out_cb[:, 2, :].flat_data
+    dpa_out_a = dpa_comb(seq_a)
+    dpa_out_b = dpa_comb(seq_b)
+    zero_chex.assert_trees_all_close(
+        dpa_out_a[:, :2, :].to_jax(), dpa_out_b[:, :2, :].to_jax(), rtol=1e-6, atol=1e-6
+    )
+
+    class _CausalDpaObjective(BasePraxisLayer):
+        """Scalar wrapper over causal `DotProductAttention` for AoT `ProvenGraph` parity verification."""
+
+        def setup(self) -> None:
+            """Register causal `DotProductAttention` sublayer."""
+            _ = self.register_sublayer(
+                "attn",
+                DotProductAttention(
+                    input_dim=4,
+                    hidden_dim=4,
+                    num_heads=2,
+                    is_causal=True,
+                    decode_cache=False,
+                    params_init=WeightInit(method="xavier", seed=23),
+                ),
+            )
+
+        def __call__(
+            self,
+            inputs: TensorOrScalar,
+            *args: TensorOrScalar,
+            **kwargs: TensorOrScalar,
+        ) -> Tensor:
+            """Return mean squared causal attention output.
+
+            Args:
+                inputs: Sequence tensor `[B, T, 4]`.
+                *args: Unused positional args.
+                **kwargs: Unused keyword args.
+
+            Returns:
+                Scalar `Tensor` objective.
+            """
+            _ = (args, kwargs)
+            y = self.sublayers["attn"](inputs)
+            return ops.mean(y * y)
+
+    _assert_aot_proven_parity_and_grad("CausalDPA", _CausalDpaObjective(), seq_a)
+
+    # 3. Public `zero_pax.ops` and `zero_pax.asarray` + `_flatten_nested` JaxArray/ProxyTensor fix
+    assert "ops" in zero_pax.EXPORTED_NAMES and "asarray" in zero_pax.EXPORTED_NAMES
+    v_in = zero_pax.asarray([-1.0, 0.0, 2.0], dtype="float32")
+    assert ops.relu(v_in).flat_data == (0.0, 0.0, 2.0)
+    zero_chex.assert_trees_all_close(
+        ops.silu(v_in).to_jax(), ops.swish(v_in).to_jax(), rtol=1e-6, atol=1e-6
+    )
+    assert ops.sigmoid(0.0).flat_data == (0.5,)
+    assert ops.gelu(v_in, approximate=True).shape == (3,)
+    assert ops.gelu(v_in, approximate=False).shape == (3,)
+    sm = ops.softmax(ops.asarray([[1.0, 2.0, 3.0]], dtype="float32"), axis=-1)
+    lsm = ops.log_softmax(ops.asarray([[1.0, 2.0, 3.0]], dtype="float32"), axis=-1)
+    zero_chex.assert_trees_all_close(ops.log(sm).to_jax(), lsm.to_jax(), rtol=1e-5, atol=1e-5)
+    assert ops.stack([v_in, v_in], axis=0).shape == (2, 3)
+    assert ops.stack([v_in, v_in], axis=-1).shape == (3, 2)
+
+    jax_a = jnp.asarray([1.5, -2.5], dtype=jnp.float32)
+    jax_b = jnp.asarray([3.5, 4.5], dtype=jnp.float32)
+    flat_jb, shape_jb = _tensor_core._flatten_nested([jax_a, jax_b])
+    assert flat_jb == (1.5, -2.5, 3.5, 4.5) and shape_jb == (2, 2)
+    flat_ct, shape_ct = _tensor_core._flatten_nested([jax_a._tensor, jax_b._tensor])
+    assert flat_ct == (1.5, -2.5, 3.5, 4.5) and shape_ct == (2, 2)
+
+    stacked_eager = zero_pax.asarray([jax_a, jax_b])
+    assert stacked_eager._cached_flat is None
+    assert stacked_eager.shape == (2, 2)
+    assert stacked_eager.flat_data == (1.5, -2.5, 3.5, 4.5)
+    nested_stacked = zero_pax.asarray([[jax_a], [jax_b]])
+    assert nested_stacked.shape == (2, 1, 2)
+    promoted_seq = zero_pax.asarray([jnp.asarray([1, 2], dtype=jnp.int32), jax_b], dtype="float64")
+    assert promoted_seq.dtype == ops.DType.float64 and promoted_seq.shape == (2, 2)
+    promoted_auto = zero_pax.asarray([jnp.asarray([1, 2], dtype=jnp.int32), jax_b])
+    assert promoted_auto.dtype == ops.DType.float32
+
+    # Symbolic ProxyTensor sequence in asarray() stacks via Unsqueeze + Concatenate; _flatten_nested rejects ProxyTensor
+    proxy_0 = ProxyTensor(id="p0", shape=(2,), dtype="float32")
+    proxy_1 = ProxyTensor(id="p1", shape=(2,), dtype="float32")
+    with pytest.raises(ZeroPaxValueError):
+        _ = _tensor_core._flatten_nested([proxy_0, proxy_1])
+    _ops.reset_active_graph("ProxyStackGraph")
+    _ops.set_eager_mode(False)
+    try:
+        tr_t0 = _ops.register_graph_input(ops.ones((2,)), name="s0")
+        tr_t1 = _ops.register_graph_input(ops.zeros((2,)), name="s1")
+        tr_stacked = zero_pax.asarray([tr_t0, tr_t1])
+        assert tr_stacked.shape == (2, 2) and tr_stacked.node_id is not None
+    finally:
+        _ops.set_eager_mode(True)
+
+
+def PaxConfig_gqa_proj() -> LayerTpl:
+    """Build a `PaxConfig` template for `AttentionProjection` used in GQA `proj_tpl` tests.
+
+    Returns:
+        Configured `PaxConfig[AttentionProjection]` template.
+    """
+    from zero_pax.types import PaxConfig
+
+    return PaxConfig(
+        cls=AttentionProjection,
+        params={"input_dim": 4, "num_heads": 2, "dim_per_head": 2, "use_bias": False},
+    )

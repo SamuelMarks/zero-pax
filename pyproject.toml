@@ -128,6 +128,8 @@ module = [
     "zero_orbax.*",
     "zero_grain",
     "zero_grain.*",
+    "ml_switcheroo_types",
+    "ml_switcheroo_types.*",
     "ml_switcheroo_ir",
     "ml_switcheroo_ir.*",
     "ml_switcheroo_compiler.contracts",

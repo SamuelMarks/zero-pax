@@ -88,6 +88,7 @@ class BatchNorm(BaseNormalization):
         use_moving_avg_in_training: Whether to use running stats during training.
         set_padded_output_to_zero: Whether to zero out padded positions in the output.
         force_eval_mode: Whether to force evaluation mode statistics.
+        direct_scale: Whether to multiply by `gamma` directly (`True`, initialized to `1.0`) or `1 + gamma` (`False`, initialized to `0.0`).
         gamma_init: Optional weight initialization for scale parameter `gamma`.
         beta_init: Optional weight initialization for shift parameter `beta`.
         epsilon: Small constant added to variance for numerical stability.
@@ -97,9 +98,36 @@ class BatchNorm(BaseNormalization):
     use_moving_avg_in_training: bool = False
     set_padded_output_to_zero: bool = True
     force_eval_mode: bool = False
+    direct_scale: bool = False
     gamma_init: WeightInit | None = None
     beta_init: WeightInit | None = None
     epsilon: float = 0.001
+
+    def _resolved_gamma_init(self) -> WeightInit:
+        """Return `gamma_init` if explicitly provided, else `ones` (`direct_scale=True`) or `zeros` (`False`).
+
+        Returns:
+            Effective `WeightInit` for `gamma`.
+        """
+        if self.gamma_init is not None:
+            return self.gamma_init
+        return WeightInit(method="ones" if self.direct_scale else "zeros", scale=1.0)
+
+    def setup(self) -> None:
+        """Eagerly allocate `gamma`, `beta`, `moving_mean`, and `moving_variance` when `dim > 0`."""
+        if self.dim > 0:
+            _ = self.get_variable("gamma", (self.dim,), init=self._resolved_gamma_init())
+            _ = self.get_variable("beta", (self.dim,), init=self.beta_init)
+            _ = self.get_buffer(
+                "moving_mean",
+                (self.dim,),
+                init=WeightInit(method="zeros"),
+            )
+            _ = self.get_buffer(
+                "moving_variance",
+                (self.dim,),
+                init=WeightInit(method="ones", scale=1.0),
+            )
 
     def __call__(
         self,
@@ -129,7 +157,12 @@ class BatchNorm(BaseNormalization):
         """
         x = self._to_tensor(inputs)
         feat_dim = self.dim if self.dim > 0 else x.shape[-1]
-        gamma_t = self.get_variable("gamma", (feat_dim,), explicit=gamma, init=self.gamma_init)
+        gamma_t = self.get_variable(
+            "gamma",
+            (feat_dim,),
+            explicit=gamma,
+            init=self._resolved_gamma_init(),
+        )
         beta_t = self.get_variable("beta", (feat_dim,), explicit=beta, init=self.beta_init)
         stored_mean = self.get_buffer(
             "moving_mean",
@@ -145,7 +178,7 @@ class BatchNorm(BaseNormalization):
         )
 
         reduce_axes = tuple(range(x.ndim - 1))
-        use_moving = self.use_moving_avg_in_training or self.force_eval_mode
+        use_moving = self.eval_mode or self.force_eval_mode or self.use_moving_avg_in_training
 
         if use_moving:
             mean_t = stored_mean
@@ -180,7 +213,8 @@ class BatchNorm(BaseNormalization):
                 "moving_variance", self.decay * stored_var + (1.0 - self.decay) * flat_var
             )
 
-        inv = (1.0 + gamma_t) / _ops.sqrt(var_t + self.epsilon)
+        scale_mult = gamma_t if self.direct_scale else (1.0 + gamma_t)
+        inv = scale_mult / _ops.sqrt(var_t + self.epsilon)
         out = (x - mean_t) * inv + beta_t
 
         if paddings is not None and self.set_padded_output_to_zero:
@@ -203,6 +237,7 @@ class GroupNorm(BaseNormalization):
         set_padded_output_to_zero: Whether to zero out padded positions in the output.
         use_scale: Whether to apply a learned scale parameter.
         use_bias: Whether to apply a learned bias parameter.
+        direct_scale: Whether to multiply by `scale` directly (`True`, initialized to `1.0`) or `1 + scale` (`False`, initialized to `0.0`).
     """
 
     num_groups: int = 32
@@ -213,6 +248,19 @@ class GroupNorm(BaseNormalization):
     set_padded_output_to_zero: bool = True
     use_scale: bool = True
     use_bias: bool = True
+    direct_scale: bool = False
+
+    def setup(self) -> None:
+        """Eagerly allocate `scale` and `bias` parameters when `dim > 0`."""
+        if self.dim > 0:
+            if self.use_scale:
+                default_scale_init = WeightInit(
+                    method="ones" if self.direct_scale else "zeros",
+                    scale=1.0,
+                )
+                _ = self.get_variable("scale", (self.dim,), init=default_scale_init)
+            if self.use_bias:
+                _ = self.get_variable("bias", (self.dim,))
 
     def __call__(
         self,
@@ -307,8 +355,17 @@ class GroupNorm(BaseNormalization):
         out = _ops.reshape(normed, orig_shape)
 
         if self.use_scale:
-            scale_t = self.get_variable("scale", (channels,), explicit=scale)
-            out = out * (1.0 + scale_t)
+            default_scale_init = WeightInit(
+                method="ones" if self.direct_scale else "zeros",
+                scale=1.0,
+            )
+            scale_t = self.get_variable(
+                "scale",
+                (channels,),
+                explicit=scale,
+                init=default_scale_init,
+            )
+            out = out * (scale_t if self.direct_scale else (1.0 + scale_t))
 
         if self.use_bias:
             bias_t = self.get_variable("bias", (channels,), explicit=bias)
@@ -338,6 +395,18 @@ class LayerNorm(BaseNormalization):
     use_scale: bool = True
     use_bias: bool = True
     reductions_in_fp32: bool = False
+
+    def setup(self) -> None:
+        """Eagerly allocate `scale` and `bias` parameters when `dim > 0`."""
+        if self.dim > 0:
+            if self.use_scale:
+                default_scale_init = WeightInit(
+                    method="ones" if self.direct_scale else "zeros",
+                    scale=1.0,
+                )
+                _ = self.get_variable("scale", (self.dim,), init=default_scale_init)
+            if self.use_bias:
+                _ = self.get_variable("bias", (self.dim,))
 
     def __call__(
         self,
@@ -401,6 +470,15 @@ class RmsNorm(BaseNormalization):
     epsilon: float = 1e-6
     direct_scale: bool = True
     intermediate_dtype: DType = None
+
+    def setup(self) -> None:
+        """Eagerly allocate RMSNorm `scale` parameter when `dim > 0`."""
+        if self.dim > 0:
+            default_scale_init = WeightInit(
+                method="ones" if self.direct_scale else "zeros",
+                scale=1.0,
+            )
+            _ = self.get_variable("scale", (self.dim,), init=default_scale_init)
 
     def __call__(
         self,

@@ -724,8 +724,8 @@ class VitEntryLayers(BasePraxisLayer):
             "patch_projection",
             None,
             Linear(
-                input_dims=in_d,
-                output_dims=out_d,
+                input_dims=self.input_dims,
+                output_dims=self.output_dims,
                 weight_init=WeightInit(method="ones", scale=1.0)
                 if (self.params_init is None or self.params_init.method == "zeros")
                 else self.params_init,
@@ -739,7 +739,7 @@ class VitEntryLayers(BasePraxisLayer):
         )
         if self.input_fc_has_bias:
             fc_bias = self.get_sublayer(
-                "patch_bias", None, Bias(dims=out_d, params_init=self.params_init)
+                "patch_bias", None, Bias(dims=self.output_dims, params_init=self.params_init)
             )
             tokens = fc_bias(tokens)
 
@@ -925,21 +925,32 @@ class VisionTransformer(BasePraxisLayer):
             "entry", self.entry_layers_tpl, VitEntryLayers(params_init=self.params_init)
         )
         tokens = entry(inputs)
+        tr_key = (
+            "transformer"
+            if self.transformer_layers_tpl is not None
+            else f"transformer_{tokens.shape[-1]}"
+        )
         backbone = self.get_sublayer(
-            "transformer",
+            tr_key,
             self.transformer_layers_tpl,
             StackedTransformer(
                 num_layers=1, model_dims=tokens.shape[-1], params_init=self.params_init
             ),
         )
         encoded = backbone(tokens)
+        is_4d_img = _ops.asarray(inputs).ndim == 4
+        exit_key = (
+            "exit"
+            if self.exit_layers_tpl is not None
+            else f"exit_{encoded.shape[-1]}_{int(is_4d_img)}"
+        )
         exit_layer = self.get_sublayer(
-            "exit",
+            exit_key,
             self.exit_layers_tpl,
             VitExitLayers(
                 hidden_dim=encoded.shape[-1],
                 output_dim=encoded.shape[-1],
-                pooled=(_ops.asarray(inputs).ndim == 4),
+                pooled=is_4d_img,
                 params_init=self.params_init,
             ),
         )

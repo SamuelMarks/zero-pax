@@ -35,6 +35,25 @@ class Embedding(BasePraxisLayer):
     array_lookup_tpl: LayerTpl = None
     einsum_tpl: LayerTpl = None
 
+    def setup(self) -> None:
+        """Eagerly allocate embedding table `w` when `num_classes > 0` and `input_dims > 0`."""
+        if self.num_classes > 0 and self.input_dims > 0:
+            _ = self.get_variable("w", (self.num_classes, self.input_dims))
+            style = self.lookup_style.upper()
+            lookup_tpl = self.array_lookup_tpl or self.array_lookup
+            if style == "INDEX" and lookup_tpl is not None:
+                _ = self.get_sublayer(
+                    "array_lookup",
+                    lookup_tpl,
+                    EinsumOp(equation="...v,vd->...d"),
+                )
+            elif style == "MATMUL":
+                _ = self.get_sublayer(
+                    "einsum",
+                    self.einsum_tpl or self.einsum,
+                    EinsumOp(equation="...v,vd->...d"),
+                )
+
     def emb_lookup(self, ids: TensorOrScalar, w: TensorOrScalar | None = None) -> Tensor:
         """Look up embeddings for integer token `ids`.
 
@@ -581,6 +600,11 @@ class TrainablePositionalEmbedding(PositionalEmbedding):
     lookup_style: str = "matmul"
     array_lookup_tpl: LayerTpl = None
     einsum_tpl: LayerTpl = None
+
+    def setup(self) -> None:
+        """Eagerly allocate positional table `w` when `max_seq_length` (non-default) and `embedding_dims` are positive."""
+        if 0 < self.max_seq_length != 10240 and self.embedding_dims > 0:
+            _ = self.get_variable("w", (self.max_seq_length, self.embedding_dims))
 
     def __call__(
         self,

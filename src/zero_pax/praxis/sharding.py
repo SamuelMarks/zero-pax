@@ -4,8 +4,13 @@ from __future__ import annotations
 
 from collections.abc import Callable
 
-from ml_switcheroo_ir import LogicalMesh
-from ml_switcheroo_ir import PartitionSpec as IRPartitionSpec
+from ml_switcheroo_types import (
+    SHARDING_LATTICE,
+    LogicalAxis,
+    LogicalMesh,
+    ShardingLatticeElem,
+)
+from ml_switcheroo_types import PartitionSpec as IRPartitionSpec
 from zero_jax import NamedSharding, ad_checkpoint, checkpoint
 from zero_jax._types import ConfigValue as JaxConfigValue
 from zero_jax._types import PyTree as JaxPyTree
@@ -226,6 +231,11 @@ def apply_autodiff_checkpoint(
 
 
 __all__ = [
+    "IRPartitionSpec",
+    "LogicalAxis",
+    "LogicalMesh",
+    "SHARDING_LATTICE",
+    "ShardingLatticeElem",
     "apply_autodiff_checkpoint",
     "build_jax_mesh",
     "build_logical_mesh",

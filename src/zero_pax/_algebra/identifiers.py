@@ -4,9 +4,47 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from typing import NewType
+from typing import NewType, TypeAlias
 
-from ml_switcheroo_ir import (
+from ml_switcheroo_types import (
+    CANONICAL_AXIS_INDEX_EQ,
+    CANONICAL_AXIS_INDEX_HASH,
+    CANONICAL_AXIS_INDEX_ORD,
+    FLOAT_EQ,
+    FLOAT_HASH,
+    FLOAT_ORD,
+    INT_EQ,
+    INT_HASH,
+    INT_ORD,
+    MESH_AXIS_NAME_EQ,
+    MESH_AXIS_NAME_HASH,
+    MESH_AXIS_NAME_ORD,
+    NON_BOOL_INT_EQ,
+    NON_BOOL_INT_HASH,
+    NON_BOOL_INT_ORD,
+    NON_NEGATIVE_FLOAT_EQ,
+    NON_NEGATIVE_FLOAT_HASH,
+    NON_NEGATIVE_FLOAT_ORD,
+    NON_NEGATIVE_INT_EQ,
+    NON_NEGATIVE_INT_HASH,
+    NON_NEGATIVE_INT_ORD,
+    POSITIVE_INT_EQ,
+    POSITIVE_INT_HASH,
+    POSITIVE_INT_ORD,
+    SEED_U32_EQ,
+    SEED_U32_HASH,
+    SEED_U32_ORD,
+    STR_EQ,
+    STR_HASH,
+    STR_ORD,
+    UNIT_INTERVAL_FLOAT_EQ,
+    UNIT_INTERVAL_FLOAT_HASH,
+    UNIT_INTERVAL_FLOAT_ORD,
+    VALIDATED_SHAPE_EQ,
+    VALIDATED_SHAPE_HASH,
+    VALIDATED_SHAPE_MONOID,
+    VALIDATED_SHAPE_ORD,
+    CanonicalAxisIndex,
     Eq,
     Err,
     HashableWitness,
@@ -15,15 +53,35 @@ from ml_switcheroo_ir import (
     Invalid,
     MeshAxisName,
     NodeId,
+    NonBoolInt,
     NonEmpty,
+    NonNegativeFloat,
+    NonNegativeInt,
     Ok,
     OpName,
     Ord,
-    Ordering,
+    PositiveInt,
     Result,
+    SeedU32,
+    UnitIntervalFloat,
     Valid,
+    ValidatedShape,
     Validation,
+    contramap_eq,
+    contramap_hash,
+    contramap_ord,
     is_non_bool_int,
+    parse_canonical_axis,
+    parse_mesh_axis_name,
+    parse_non_negative_float,
+    parse_non_negative_int,
+    parse_positive_int,
+    parse_seed_u32,
+    parse_unit_interval_float,
+    tuple_eq,
+    tuple_hash_witness,
+    tuple_ord,
+    validate_concrete_shape,
 )
 
 from zero_pax._algebra.errors import (
@@ -34,141 +92,36 @@ from zero_pax._algebra.errors import (
     ZeroPaxDomainError,
 )
 
+AxisName: TypeAlias = MeshAxisName
+AXIS_NAME_EQ: Eq[AxisName] = MESH_AXIS_NAME_EQ
+AXIS_NAME_ORD: Ord[AxisName] = MESH_AXIS_NAME_ORD
+AXIS_NAME_HASH: HashableWitness[AxisName] = MESH_AXIS_NAME_HASH
+
 CanonicalAxis = NewType("CanonicalAxis", int)
-ValidatedShape = NewType("ValidatedShape", tuple[int, ...])
 PositiveDim = NewType("PositiveDim", int)
 NonNegativeStep = NewType("NonNegativeStep", int)
 ProbabilityRate = NewType("ProbabilityRate", float)
 LayerScopeName = NewType("LayerScopeName", str)
 
+CANONICAL_AXIS_ORD: Ord[CanonicalAxis] = contramap_ord(INT_ORD, int)
+CANONICAL_AXIS_EQ: Eq[CanonicalAxis] = CANONICAL_AXIS_ORD.eq_witness
+CANONICAL_AXIS_HASH: HashableWitness[CanonicalAxis] = contramap_hash(INT_HASH, int)
 
-def _compare_ints(lhs: int, rhs: int) -> Ordering:
-    """Compare two integers into an `ml_switcheroo_ir.Ordering` enum member.
+POSITIVE_DIM_ORD: Ord[PositiveDim] = contramap_ord(INT_ORD, int)
+POSITIVE_DIM_EQ: Eq[PositiveDim] = POSITIVE_DIM_ORD.eq_witness
+POSITIVE_DIM_HASH: HashableWitness[PositiveDim] = contramap_hash(INT_HASH, int)
 
-    Args:
-        lhs: Left integer operand.
-        rhs: Right integer operand.
+NON_NEGATIVE_STEP_ORD: Ord[NonNegativeStep] = contramap_ord(INT_ORD, int)
+NON_NEGATIVE_STEP_EQ: Eq[NonNegativeStep] = NON_NEGATIVE_STEP_ORD.eq_witness
+NON_NEGATIVE_STEP_HASH: HashableWitness[NonNegativeStep] = contramap_hash(INT_HASH, int)
 
-    Returns:
-        `Ordering.LT`, `Ordering.EQ`, or `Ordering.GT`.
-    """
-    if lhs < rhs:
-        return Ordering.LT
-    if lhs > rhs:
-        return Ordering.GT
-    return Ordering.EQ
+PROBABILITY_RATE_ORD: Ord[ProbabilityRate] = contramap_ord(FLOAT_ORD, float)
+PROBABILITY_RATE_EQ: Eq[ProbabilityRate] = PROBABILITY_RATE_ORD.eq_witness
+PROBABILITY_RATE_HASH: HashableWitness[ProbabilityRate] = contramap_hash(FLOAT_HASH, float)
 
-
-def _compare_floats(lhs: float, rhs: float) -> Ordering:
-    """Compare two finite floats into an `ml_switcheroo_ir.Ordering` enum member.
-
-    Args:
-        lhs: Left float operand.
-        rhs: Right float operand.
-
-    Returns:
-        `Ordering.LT`, `Ordering.EQ`, or `Ordering.GT`.
-    """
-    if lhs < rhs:
-        return Ordering.LT
-    if lhs > rhs:
-        return Ordering.GT
-    return Ordering.EQ
-
-
-def _compare_strs(lhs: str, rhs: str) -> Ordering:
-    """Compare two strings lexicographically into an `ml_switcheroo_ir.Ordering` enum member.
-
-    Args:
-        lhs: Left string operand.
-        rhs: Right string operand.
-
-    Returns:
-        `Ordering.LT`, `Ordering.EQ`, or `Ordering.GT`.
-    """
-    if lhs < rhs:
-        return Ordering.LT
-    if lhs > rhs:
-        return Ordering.GT
-    return Ordering.EQ
-
-
-def _compare_int_tuples(lhs: tuple[int, ...], rhs: tuple[int, ...]) -> Ordering:
-    """Compare two integer tuples lexicographically into an `ml_switcheroo_ir.Ordering`.
-
-    Args:
-        lhs: Left integer tuple.
-        rhs: Right integer tuple.
-
-    Returns:
-        `Ordering.LT`, `Ordering.EQ`, or `Ordering.GT`.
-    """
-    if lhs < rhs:
-        return Ordering.LT
-    if lhs > rhs:
-        return Ordering.GT
-    return Ordering.EQ
-
-
-CANONICAL_AXIS_EQ: Eq[CanonicalAxis] = Eq(eq=lambda a, b: int(a) == int(b))
-CANONICAL_AXIS_ORD: Ord[CanonicalAxis] = Ord(
-    eq_witness=CANONICAL_AXIS_EQ,
-    compare=lambda a, b: _compare_ints(int(a), int(b)),
-)
-CANONICAL_AXIS_HASH: HashableWitness[CanonicalAxis] = HashableWitness(
-    eq_witness=CANONICAL_AXIS_EQ,
-    hash_value=hash,
-)
-
-VALIDATED_SHAPE_EQ: Eq[ValidatedShape] = Eq(eq=lambda a, b: tuple(a) == tuple(b))
-VALIDATED_SHAPE_ORD: Ord[ValidatedShape] = Ord(
-    eq_witness=VALIDATED_SHAPE_EQ,
-    compare=lambda a, b: _compare_int_tuples(tuple(a), tuple(b)),
-)
-VALIDATED_SHAPE_HASH: HashableWitness[ValidatedShape] = HashableWitness(
-    eq_witness=VALIDATED_SHAPE_EQ,
-    hash_value=hash,
-)
-
-POSITIVE_DIM_EQ: Eq[PositiveDim] = Eq(eq=lambda a, b: int(a) == int(b))
-POSITIVE_DIM_ORD: Ord[PositiveDim] = Ord(
-    eq_witness=POSITIVE_DIM_EQ,
-    compare=lambda a, b: _compare_ints(int(a), int(b)),
-)
-POSITIVE_DIM_HASH: HashableWitness[PositiveDim] = HashableWitness(
-    eq_witness=POSITIVE_DIM_EQ,
-    hash_value=hash,
-)
-
-NON_NEGATIVE_STEP_EQ: Eq[NonNegativeStep] = Eq(eq=lambda a, b: int(a) == int(b))
-NON_NEGATIVE_STEP_ORD: Ord[NonNegativeStep] = Ord(
-    eq_witness=NON_NEGATIVE_STEP_EQ,
-    compare=lambda a, b: _compare_ints(int(a), int(b)),
-)
-NON_NEGATIVE_STEP_HASH: HashableWitness[NonNegativeStep] = HashableWitness(
-    eq_witness=NON_NEGATIVE_STEP_EQ,
-    hash_value=hash,
-)
-
-PROBABILITY_RATE_EQ: Eq[ProbabilityRate] = Eq(eq=lambda a, b: float(a) == float(b))
-PROBABILITY_RATE_ORD: Ord[ProbabilityRate] = Ord(
-    eq_witness=PROBABILITY_RATE_EQ,
-    compare=lambda a, b: _compare_floats(float(a), float(b)),
-)
-PROBABILITY_RATE_HASH: HashableWitness[ProbabilityRate] = HashableWitness(
-    eq_witness=PROBABILITY_RATE_EQ,
-    hash_value=hash,
-)
-
-LAYER_SCOPE_NAME_EQ: Eq[LayerScopeName] = Eq(eq=lambda a, b: str(a) == str(b))
-LAYER_SCOPE_NAME_ORD: Ord[LayerScopeName] = Ord(
-    eq_witness=LAYER_SCOPE_NAME_EQ,
-    compare=lambda a, b: _compare_strs(str(a), str(b)),
-)
-LAYER_SCOPE_NAME_HASH: HashableWitness[LayerScopeName] = HashableWitness(
-    eq_witness=LAYER_SCOPE_NAME_EQ,
-    hash_value=hash,
-)
+LAYER_SCOPE_NAME_ORD: Ord[LayerScopeName] = contramap_ord(STR_ORD, str)
+LAYER_SCOPE_NAME_EQ: Eq[LayerScopeName] = LAYER_SCOPE_NAME_ORD.eq_witness
+LAYER_SCOPE_NAME_HASH: HashableWitness[LayerScopeName] = contramap_hash(STR_HASH, str)
 
 
 def validate_canonical_axis(
@@ -177,6 +130,8 @@ def validate_canonical_axis(
     operation: str = "axis",
 ) -> Result[ZeroPaxDomainError, CanonicalAxis]:
     """Validate and canonicalize a signed axis index into `[0, ndim)`, rejecting booleans.
+
+    Delegates bounds canonicalization to Tier-0 `ml_switcheroo_types.parse_canonical_axis`.
 
     Args:
         axis: Candidate signed integer axis index.
@@ -195,8 +150,8 @@ def validate_canonical_axis(
                 detail=f"{operation}: axis {axis!r} is invalid for rank {ndim!r}.",
             )
         )
-    normalized = axis if axis >= 0 else ndim + axis
-    if normalized < 0 or normalized >= ndim:
+    parsed = parse_canonical_axis(axis, ndim)
+    if isinstance(parsed, Err):
         return Err(
             AxisBoundsDomainFault(
                 axis=axis,
@@ -205,7 +160,7 @@ def validate_canonical_axis(
                 detail=f"{operation}: axis {axis} is out of bounds for rank {ndim}.",
             )
         )
-    return Ok(CanonicalAxis(normalized))
+    return Ok(CanonicalAxis(int(parsed.value)))
 
 
 def validate_shape(
@@ -213,6 +168,8 @@ def validate_shape(
     operation: str = "shape",
 ) -> Validation[NonEmpty[ZeroPaxDomainError], ValidatedShape]:
     """Applicatively validate every dimension in `dims`, accumulating all errors into `NonEmpty`.
+
+    Produces a Tier-0 `ml_switcheroo_types.ValidatedShape` tuple of `NonNegativeInt` dimensions.
 
     Args:
         dims: Candidate sequence of integer tensor dimensions.
@@ -222,7 +179,7 @@ def validate_shape(
         `Valid(ValidatedShape)` when all dimensions are non-boolean non-negative ints, else `Invalid`.
     """
     faults: list[ZeroPaxDomainError] = []
-    cleaned: list[int] = []
+    cleaned: list[NonNegativeInt] = []
     raw_tuple = tuple(int(d) for d in dims)
     for idx, dim in enumerate(dims):
         if not is_non_bool_int(dim):
@@ -234,17 +191,19 @@ def validate_shape(
                     detail=f"{operation}: dimension[{idx}] must be a non-boolean int, got {dim!r}.",
                 )
             )
-        elif dim < 0:
-            faults.append(
-                ShapeBroadcastDomainFault(
-                    lhs_shape=raw_tuple,
-                    rhs_shape=(),
-                    operation=operation,
-                    detail=f"{operation}: dimension[{idx}] must be >= 0, got {dim}.",
-                )
-            )
         else:
-            cleaned.append(dim)
+            parsed_dim = parse_non_negative_int(dim)
+            if isinstance(parsed_dim, Err):
+                faults.append(
+                    ShapeBroadcastDomainFault(
+                        lhs_shape=raw_tuple,
+                        rhs_shape=(),
+                        operation=operation,
+                        detail=f"{operation}: dimension[{idx}] must be >= 0, got {dim}.",
+                    )
+                )
+            else:
+                cleaned.append(parsed_dim.value)
     if faults:
         return Invalid(NonEmpty(head=faults[0], tail=tuple(faults[1:])))
     return Valid(ValidatedShape(tuple(cleaned)))
@@ -256,7 +215,7 @@ def validate_positive_dim(
     layer_name: str = "BasePraxisLayer",
     param_name: str = "dim",
 ) -> Result[ZeroPaxDomainError, PositiveDim]:
-    """Validate a strictly positive feature or batch dimension (`>= 1`), rejecting booleans.
+    """Validate a strictly positive feature or batch dimension (`>= 1`) via Tier-0 `parse_positive_int`.
 
     Args:
         dim: Candidate integer dimension size.
@@ -266,7 +225,8 @@ def validate_positive_dim(
     Returns:
         `Ok(PositiveDim)` when `dim >= 1` and non-boolean, else `Err(LayerParameterDomainFault)`.
     """
-    if not is_non_bool_int(dim) or dim < 1:
+    parsed = parse_positive_int(dim)
+    if isinstance(parsed, Err):
         return Err(
             LayerParameterDomainFault(
                 layer_name=layer_name,
@@ -274,7 +234,7 @@ def validate_positive_dim(
                 constraint=f"{layer_name}.{param_name} must be a non-boolean int >= 1, got {dim!r}.",
             )
         )
-    return Ok(PositiveDim(dim))
+    return Ok(PositiveDim(int(parsed.value)))
 
 
 def validate_non_negative_step(
@@ -283,7 +243,7 @@ def validate_non_negative_step(
     layer_name: str = "PaxTrainer",
     param_name: str = "step",
 ) -> Result[ZeroPaxDomainError, NonNegativeStep]:
-    """Validate a non-negative step or epoch counter (`>= 0`), rejecting booleans.
+    """Validate a non-negative step or epoch counter (`>= 0`) via Tier-0 `parse_non_negative_int`.
 
     Args:
         step: Candidate step index.
@@ -293,7 +253,8 @@ def validate_non_negative_step(
     Returns:
         `Ok(NonNegativeStep)` when `step >= 0` and non-boolean, else `Err(LayerParameterDomainFault)`.
     """
-    if not is_non_bool_int(step) or step < 0:
+    parsed = parse_non_negative_int(step)
+    if isinstance(parsed, Err):
         return Err(
             LayerParameterDomainFault(
                 layer_name=layer_name,
@@ -301,7 +262,7 @@ def validate_non_negative_step(
                 constraint=f"{layer_name}.{param_name} must be a non-boolean int >= 0, got {step!r}.",
             )
         )
-    return Ok(NonNegativeStep(step))
+    return Ok(NonNegativeStep(int(parsed.value)))
 
 
 def validate_probability_rate(
@@ -311,7 +272,7 @@ def validate_probability_rate(
     param_name: str = "keep_prob",
     allow_one: bool = True,
 ) -> Result[ZeroPaxDomainError, ProbabilityRate]:
-    """Validate a probability or dropout rate in `[0.0, 1.0]` (or `[0.0, 1.0)`), rejecting booleans.
+    """Validate a probability or dropout rate in `[0.0, 1.0]` (or `[0.0, 1.0)`) via Tier-0 `parse_unit_interval_float`.
 
     Args:
         rate: Candidate probability scalar.
@@ -331,9 +292,9 @@ def validate_probability_rate(
             )
         )
     frate = float(rate)
-    upper_invalid = frate > 1.0 if allow_one else frate >= 1.0
     interval = "[0.0, 1.0]" if allow_one else "[0.0, 1.0)"
-    if math.isnan(frate) or frate < 0.0 or upper_invalid:
+    parsed = parse_unit_interval_float(frate)
+    if isinstance(parsed, Err) or math.isnan(frate) or (not allow_one and frate >= 1.0):
         return Err(
             LayerParameterDomainFault(
                 layer_name=layer_name,
@@ -341,7 +302,7 @@ def validate_probability_rate(
                 constraint=f"{layer_name}.{param_name} must lie in {interval}, got {rate}.",
             )
         )
-    return Ok(ProbabilityRate(frate))
+    return Ok(ProbabilityRate(float(parsed.value)))
 
 
 def parse_layer_scope_name(raw: str) -> Result[ZeroPaxDomainError, LayerScopeName]:
@@ -369,35 +330,94 @@ def parse_layer_scope_name(raw: str) -> Result[ZeroPaxDomainError, LayerScopeNam
 
 
 __all__ = [
+    "AXIS_NAME_EQ",
+    "AXIS_NAME_HASH",
+    "AXIS_NAME_ORD",
+    "AxisName",
     "CANONICAL_AXIS_EQ",
     "CANONICAL_AXIS_HASH",
+    "CANONICAL_AXIS_INDEX_EQ",
+    "CANONICAL_AXIS_INDEX_HASH",
+    "CANONICAL_AXIS_INDEX_ORD",
     "CANONICAL_AXIS_ORD",
+    "CanonicalAxis",
+    "CanonicalAxisIndex",
+    "FLOAT_EQ",
+    "FLOAT_HASH",
+    "FLOAT_ORD",
+    "INT_EQ",
+    "INT_HASH",
+    "INT_ORD",
     "LAYER_SCOPE_NAME_EQ",
     "LAYER_SCOPE_NAME_HASH",
     "LAYER_SCOPE_NAME_ORD",
+    "LayerScopeName",
+    "MESH_AXIS_NAME_EQ",
+    "MESH_AXIS_NAME_HASH",
+    "MESH_AXIS_NAME_ORD",
+    "MeshAxisName",
+    "NON_BOOL_INT_EQ",
+    "NON_BOOL_INT_HASH",
+    "NON_BOOL_INT_ORD",
+    "NON_NEGATIVE_FLOAT_EQ",
+    "NON_NEGATIVE_FLOAT_HASH",
+    "NON_NEGATIVE_FLOAT_ORD",
+    "NON_NEGATIVE_INT_EQ",
+    "NON_NEGATIVE_INT_HASH",
+    "NON_NEGATIVE_INT_ORD",
     "NON_NEGATIVE_STEP_EQ",
     "NON_NEGATIVE_STEP_HASH",
     "NON_NEGATIVE_STEP_ORD",
+    "NodeId",
+    "NonBoolInt",
+    "NonNegativeFloat",
+    "NonNegativeInt",
+    "NonNegativeStep",
+    "OpName",
     "POSITIVE_DIM_EQ",
     "POSITIVE_DIM_HASH",
     "POSITIVE_DIM_ORD",
+    "POSITIVE_INT_EQ",
+    "POSITIVE_INT_HASH",
+    "POSITIVE_INT_ORD",
     "PROBABILITY_RATE_EQ",
     "PROBABILITY_RATE_HASH",
     "PROBABILITY_RATE_ORD",
+    "PositiveDim",
+    "PositiveInt",
+    "ProbabilityRate",
+    "SEED_U32_EQ",
+    "SEED_U32_HASH",
+    "SEED_U32_ORD",
+    "STR_EQ",
+    "STR_HASH",
+    "STR_ORD",
+    "SeedU32",
+    "UNIT_INTERVAL_FLOAT_EQ",
+    "UNIT_INTERVAL_FLOAT_HASH",
+    "UNIT_INTERVAL_FLOAT_ORD",
+    "UnitIntervalFloat",
     "VALIDATED_SHAPE_EQ",
     "VALIDATED_SHAPE_HASH",
+    "VALIDATED_SHAPE_MONOID",
     "VALIDATED_SHAPE_ORD",
-    "CanonicalAxis",
-    "LayerScopeName",
-    "MeshAxisName",
-    "NodeId",
-    "NonNegativeStep",
-    "OpName",
-    "PositiveDim",
-    "ProbabilityRate",
     "ValidatedShape",
+    "contramap_eq",
+    "contramap_hash",
+    "contramap_ord",
+    "parse_canonical_axis",
     "parse_layer_scope_name",
+    "parse_mesh_axis_name",
+    "parse_non_negative_float",
+    "parse_non_negative_int",
+    "parse_positive_int",
+    "parse_seed_u32",
+    "parse_unit_interval_float",
+    "tuple_eq",
+    "tuple_hash_witness",
+    "tuple_ord",
     "validate_canonical_axis",
+    "validate_concrete_shape",
     "validate_non_negative_step",
     "validate_positive_dim",
     "validate_probability_rate",

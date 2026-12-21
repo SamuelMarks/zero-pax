@@ -11,7 +11,7 @@ from zero_pax.praxis.layers.convolutions import CausalDepthwiseConv1D
 from zero_pax.praxis.layers.linear_pooling import EinsumOp, PerDimScale
 from zero_pax.praxis.layers.normalizations import LayerNorm, RmsNorm
 from zero_pax.praxis.layers.quantization_utils import Dropout
-from zero_pax.types import Tensor, TensorOrScalar, WeightInit
+from zero_pax.types import DType, Tensor, TensorOrScalar, WeightInit
 
 
 def _apply_rotary_position_emb(
@@ -67,6 +67,37 @@ def _normalize_attention_mask(atten_mask: TensorOrScalar) -> Tensor:
     return mask_t
 
 
+def _build_causal_attention_bias(
+    q_len: int,
+    k_len: int,
+    *,
+    dtype: DType = "float32",
+    is_traced: bool = False,
+) -> Tensor:
+    """Build a lower-triangular additive causal bias `(1, 1, q_len, k_len)` (`0.0` for `k <= q`, `-1e9` for `k > q`).
+
+    Args:
+        q_len: Query sequence length `T_q`.
+        k_len: Key sequence length `T_k`.
+        dtype: Target floating-point data type.
+        is_traced: Whether symbolic AoT tracing is active on attention logits.
+
+    Returns:
+        Additive causal bias `Tensor` of shape `(1, 1, q_len, k_len)`.
+    """
+    with _ops.eager_execution_scope():
+        q_idx = _ops.reshape(_ops.arange(q_len), (1, 1, q_len, 1))
+        k_idx = _ops.reshape(_ops.arange(k_len), (1, 1, 1, k_len))
+        eager_bias = _ops.where(q_idx >= k_idx, 0.0, -1e9).astype(dtype)
+    if is_traced:
+        return Tensor(
+            eager_bias.flat_data,
+            (1, 1, q_len, k_len),
+            dtype=_ops.resolve_dtype(dtype),
+        )
+    return eager_bias
+
+
 class AttentionProjection(BasePraxisLayer):
     """Multi-head attention linear projection layer (`[B, T, D] <-> [B, T, N, H]`).
 
@@ -91,6 +122,40 @@ class AttentionProjection(BasePraxisLayer):
     use_nhd_shape: bool = False
     explicit_fan_in_fan_out_axes: bool = False
     einsum_tpl: LayerTpl = None
+
+    def setup(self) -> None:
+        """Eagerly allocate projection weights `w` and optional bias `b` when dimensions are positive."""
+        if self.input_dim > 0 and self.num_heads > 0 and self.dim_per_head > 0:
+            n_heads = self.num_heads
+            h_dim = self.dim_per_head
+            d_dim = self.input_dim
+            w_init = self.params_init
+            if (
+                self.explicit_fan_in_fan_out_axes
+                and w_init is not None
+                and w_init.method != "zeros"
+            ):
+                fan_in = float(n_heads * h_dim) if self.is_output_projection else float(d_dim)
+                fan_out = float(d_dim) if self.is_output_projection else float(n_heads * h_dim)
+                eff_scale = w_init.scale * math.sqrt(
+                    (fan_in + float(h_dim)) / max(1.0, fan_in + fan_out)
+                )
+                w_init = WeightInit(method=w_init.method, scale=eff_scale, seed=w_init.seed)
+            if self.is_output_projection:
+                w_shape = (n_heads, h_dim, d_dim) if self.use_nhd_shape else (d_dim, n_heads, h_dim)
+                _ = self.get_variable("w", w_shape, init=w_init)
+                _ = self.get_sublayer(
+                    "einsum_out", self.einsum_tpl, EinsumOp(equation="...nh,nhd->...d")
+                )
+                if self.use_bias:
+                    _ = self.get_variable("b", (d_dim,))
+            else:
+                _ = self.get_variable("w", (d_dim, n_heads, h_dim), init=w_init)
+                _ = self.get_sublayer(
+                    "einsum_in", self.einsum_tpl, EinsumOp(equation="...d,dnh->...nh")
+                )
+                if self.use_bias:
+                    _ = self.get_variable("b", (n_heads, h_dim))
 
     def __call__(
         self,
@@ -352,6 +417,7 @@ class DotProductAttention(BasePraxisLayer):
         causal_depthwise_conv1d_tpl: Optional causal depthwise conv1d template.
         ln_tpl: Optional layer normalization template.
         decoding_maybe_shard_projections: Whether to shard projections during decoding.
+        is_causal: Whether to apply a built-in lower-triangular causal attention mask.
     """
 
     input_dim: int = 0
@@ -390,6 +456,73 @@ class DotProductAttention(BasePraxisLayer):
     causal_depthwise_conv1d_tpl: LayerTpl = None
     ln_tpl: LayerTpl = None
     decoding_maybe_shard_projections: bool = False
+    is_causal: bool = False
+
+    def setup(self) -> None:
+        """Eagerly allocate Q/K/V/post `AttentionProjection` sublayers when dimensions are configured."""
+        n_heads = self.num_heads if self.num_heads > 0 else 1
+        h_dim = (
+            self.dim_per_head
+            if (self.dim_per_head is not None and self.dim_per_head > 0)
+            else (
+                self.hidden_dim // n_heads
+                if self.hidden_dim > 0
+                else (max(1, self.input_dim // n_heads) if self.input_dim > 0 else 0)
+            )
+        )
+        if self.input_dim > 0 and h_dim > 0:
+            d_dim = self.input_dim
+            eff_init = (
+                WeightInit(method="normal", scale=1.0 / math.sqrt(float(max(1, d_dim))))
+                if self.internal_gshard_gaussian_init
+                else self.params_init
+            )
+            shard_flag = self.decoding_maybe_shard_projections
+            _ = self.get_sublayer(
+                "post",
+                None,
+                AttentionProjection(
+                    input_dim=d_dim,
+                    num_heads=n_heads,
+                    dim_per_head=h_dim,
+                    is_output_projection=True,
+                    use_bias=self.use_bias,
+                    use_nhd_shape=self.output_proj_use_nhd_shape,
+                    explicit_fan_in_fan_out_axes=shard_flag,
+                    params_init=eff_init,
+                ),
+            )
+            if self.combine_qkv or self.combined_qkv_proj_tpl is not None:
+                _ = self.get_sublayer(
+                    "combined_qkv",
+                    self.combined_qkv_proj_tpl,
+                    AttentionProjection(
+                        input_dim=d_dim,
+                        num_heads=3 * n_heads,
+                        dim_per_head=h_dim,
+                        is_output_projection=False,
+                        use_bias=self.use_bias,
+                        explicit_fan_in_fan_out_axes=shard_flag,
+                        params_init=eff_init,
+                    ),
+                )
+            else:
+                for proj_name in ("query", "key", "value"):
+                    _ = self.get_sublayer(
+                        proj_name,
+                        self.proj_tpl,
+                        AttentionProjection(
+                            input_dim=d_dim,
+                            num_heads=n_heads,
+                            dim_per_head=h_dim,
+                            is_output_projection=False,
+                            use_bias=self.use_bias,
+                            explicit_fan_in_fan_out_axes=shard_flag,
+                            params_init=eff_init,
+                        ),
+                    )
+            if self.ln_tpl is not None:
+                _ = self.get_sublayer("qk_ln", self.ln_tpl, LayerNorm(dim=h_dim))
 
     def _compute_context_mask(self, seq_len: int) -> Tensor | None:
         """Return an optional `(1, 1, T, T)` additive mask (`0.0` allowed, `-1e9` masked).
@@ -661,6 +794,14 @@ class DotProductAttention(BasePraxisLayer):
         if ctx_mask is not None and q_in.shape[1] == k_in.shape[1]:
             logits = logits + ctx_mask
 
+        if self.is_causal:
+            logits = logits + _build_causal_attention_bias(
+                q_in.shape[1],
+                k_in.shape[1],
+                dtype=logits.dtype,
+                is_traced=_ops.is_traced_tensor(logits),
+            )
+
         norm_mask: Tensor | None = None
         if atten_mask is not None:
             norm_mask = _normalize_attention_mask(atten_mask)
@@ -928,9 +1069,13 @@ class GroupedQueryAttention(BasePraxisLayer):
         atten_logit_cap: Optional tanh soft-cap threshold for attention logits.
         rope_min_max_timescales: Optional `(min_timescale, max_timescale)` tuple for RoPE.
         qk_norm: Whether to apply RMSNorm QK-normalization across `q` and `k` heads.
-        ln_tpl: Optional QK-normalization layer template (defaults to `RmsNorm` when `qk_norm` is True).
+        use_qk_norm: Alias enabling RMSNorm QK-normalization across distinct `q_norm` and `k_norm` sublayers.
+        qk_norm_epsilon: Numerical stability epsilon passed to `q_norm` and `k_norm` `RmsNorm` sublayers.
+        qk_direct_scale: Whether `q_norm` and `k_norm` multiply by `scale` directly (`True`) or `1 + scale` (`False`).
+        ln_tpl: Optional QK-normalization layer template (defaults to `RmsNorm` when `qk_norm` or `use_qk_norm` is True).
         use_rotary_position_emb: Whether to apply Rotary Position Embeddings (RoPE).
         rope_theta: Optional base frequency (`max_timescale`) for RoPE (e.g. `10000.0` or `1000000.0`).
+        is_causal: Whether to apply a built-in lower-triangular causal attention mask in Eager and AoT modes.
     """
 
     input_dim: int = 0
@@ -946,9 +1091,115 @@ class GroupedQueryAttention(BasePraxisLayer):
     atten_logit_cap: float = 0.0
     rope_min_max_timescales: tuple[int, int] | None = None
     qk_norm: bool = False
+    use_qk_norm: bool = False
+    qk_norm_epsilon: float = 1e-6
+    qk_direct_scale: bool = True
     ln_tpl: LayerTpl = None
     use_rotary_position_emb: bool = False
     rope_theta: float | None = None
+    is_causal: bool = False
+
+    def _resolve_gqa_dims(self, fallback_input_dim: int = 0) -> tuple[int, int, int, int]:
+        """Resolve `(d_dim, n_heads, kv_heads, h_dim)` from layer fields and optional input width.
+
+        Args:
+            fallback_input_dim: Fallback input feature width (`0` during `setup()`).
+
+        Returns:
+            Quadruple `(d_dim, n_heads, kv_heads, h_dim)`.
+        """
+        d_dim = self.input_dim if self.input_dim > 0 else fallback_input_dim
+        n_heads = max(1, self.num_heads)
+        kv_heads = max(1, min(self.num_kv_heads if self.num_kv_heads > 0 else n_heads, n_heads))
+        if n_heads % kv_heads != 0:
+            kv_heads = 1
+        if self.dim_per_head > 0:
+            h_dim = self.dim_per_head
+        elif self.hidden_dim > 0:
+            h_dim = max(1, self.hidden_dim // n_heads)
+        elif d_dim > 0:
+            h_dim = max(1, d_dim // n_heads)
+        else:
+            h_dim = 0
+        return d_dim, n_heads, kv_heads, h_dim
+
+    def _ensure_qk_norm_sublayers(self, h_dim: int) -> None:
+        """Ensure distinct `q_norm` and `k_norm` `RmsNorm` sublayers are registered in `self.sublayers`.
+
+        Args:
+            h_dim: Per-head feature dimension `H`.
+        """
+        if "q_norm" not in self.sublayers:
+            _ = self.get_sublayer(
+                "q_norm",
+                self.ln_tpl,
+                RmsNorm(
+                    dim=h_dim,
+                    epsilon=self.qk_norm_epsilon,
+                    direct_scale=self.qk_direct_scale,
+                ),
+            )
+        if "k_norm" not in self.sublayers:
+            _ = self.get_sublayer(
+                "k_norm",
+                self.ln_tpl,
+                RmsNorm(
+                    dim=h_dim,
+                    epsilon=self.qk_norm_epsilon,
+                    direct_scale=self.qk_direct_scale,
+                ),
+            )
+
+    def setup(self) -> None:
+        """Eagerly allocate GQA projection parameters and distinct `q_norm` / `k_norm` sublayers."""
+        d_dim, n_heads, kv_heads, h_dim = self._resolve_gqa_dims(0)
+        if d_dim > 0 and h_dim > 0:
+            if self.proj_tpl is not None:
+                _ = self.get_sublayer(
+                    "q_proj",
+                    self.proj_tpl,
+                    AttentionProjection(
+                        input_dim=d_dim,
+                        num_heads=n_heads,
+                        dim_per_head=h_dim,
+                        use_bias=self.use_bias,
+                    ),
+                )
+                _ = self.get_sublayer(
+                    "k_proj",
+                    self.proj_tpl,
+                    AttentionProjection(
+                        input_dim=d_dim,
+                        num_heads=kv_heads,
+                        dim_per_head=h_dim,
+                        use_bias=self.use_bias,
+                    ),
+                )
+                _ = self.get_sublayer(
+                    "v_proj",
+                    self.proj_tpl,
+                    AttentionProjection(
+                        input_dim=d_dim,
+                        num_heads=kv_heads,
+                        dim_per_head=h_dim,
+                        use_bias=self.use_bias,
+                    ),
+                )
+                _ = self.get_variable("w_o", (n_heads, h_dim, d_dim))
+                if self.use_bias:
+                    _ = self.get_variable("b_o", (d_dim,))
+            else:
+                _ = self.get_variable("w_q", (d_dim, n_heads, h_dim))
+                _ = self.get_variable("w_k", (d_dim, kv_heads, h_dim))
+                _ = self.get_variable("w_v", (d_dim, kv_heads, h_dim))
+                _ = self.get_variable("w_o", (n_heads, h_dim, d_dim))
+                if self.use_bias:
+                    _ = self.get_variable("b_q", (n_heads, h_dim))
+                    _ = self.get_variable("b_k", (kv_heads, h_dim))
+                    _ = self.get_variable("b_v", (kv_heads, h_dim))
+                    _ = self.get_variable("b_o", (d_dim,))
+        if (self.qk_norm or self.use_qk_norm or self.ln_tpl is not None) and h_dim > 0:
+            self._ensure_qk_norm_sublayers(h_dim)
 
     def __call__(
         self,
@@ -992,16 +1243,7 @@ class GroupedQueryAttention(BasePraxisLayer):
         k_in = q_in if key_vec is None else self._to_tensor(key_vec)
         v_in = q_in if value_vec is None else self._to_tensor(value_vec)
 
-        d_dim = self.input_dim if self.input_dim > 0 else q_in.shape[-1]
-        n_heads = max(1, self.num_heads)
-        kv_heads = max(1, min(self.num_kv_heads if self.num_kv_heads > 0 else n_heads, n_heads))
-        if n_heads % kv_heads != 0:
-            kv_heads = 1
-        h_dim = (
-            self.dim_per_head
-            if self.dim_per_head > 0
-            else (self.hidden_dim // n_heads if self.hidden_dim > 0 else max(1, d_dim // n_heads))
-        )
+        d_dim, n_heads, kv_heads, h_dim = self._resolve_gqa_dims(q_in.shape[-1])
 
         if (
             self.proj_tpl is not None
@@ -1053,9 +1295,10 @@ class GroupedQueryAttention(BasePraxisLayer):
                 k = k + bk_t
                 v = v + bv_t
 
-        if self.qk_norm or self.ln_tpl is not None:
-            q_norm = self.get_sublayer("q_norm", self.ln_tpl, RmsNorm(dim=h_dim))
-            k_norm = self.get_sublayer("k_norm", self.ln_tpl, RmsNorm(dim=h_dim))
+        if self.qk_norm or self.use_qk_norm or self.ln_tpl is not None:
+            self._ensure_qk_norm_sublayers(h_dim)
+            q_norm = self.get_sublayer("q_norm", self.ln_tpl, Identity())
+            k_norm = self.get_sublayer("k_norm", self.ln_tpl, Identity())
             q = q_norm(q)
             k = k_norm(k)
 
@@ -1089,6 +1332,13 @@ class GroupedQueryAttention(BasePraxisLayer):
         logits = _ops.einsum("btnh,bsnh->bnts", q, k)
         if self.atten_logit_cap > 0.0:
             logits = self.atten_logit_cap * _ops.tanh(logits / self.atten_logit_cap)
+        if self.is_causal:
+            logits = logits + _build_causal_attention_bias(
+                q.shape[1],
+                k.shape[1],
+                dtype=logits.dtype,
+                is_traced=_ops.is_traced_tensor(logits),
+            )
         if atten_mask is not None:
             logits = logits + _normalize_attention_mask(atten_mask)
 

@@ -6,7 +6,25 @@ import math
 from collections.abc import Callable, Sequence
 from typing import Generic, Literal, Protocol, TypeAlias, TypeVar, runtime_checkable
 
-from ml_switcheroo_ir.types import DType as CompilerDType
+from ml_switcheroo_types import (
+    SHARDING_LATTICE,
+    TREE_DEF_EQ,
+    TREE_DEF_HASH,
+    TREE_DEF_PRETTY,
+    ConvKernelLayout,
+    Device,
+    DeviceType,
+    LogicalAxis,
+    LogicalMesh,
+    OpSchema,
+    PartitionSpec,
+    PyTreeNodeTypeclass,
+    ShardingLatticeElem,
+    SpatialLayout,
+    StateParadigm,
+    TreeDef,
+)
+from ml_switcheroo_types import DType as CompilerDType
 from pydantic import BaseModel, ConfigDict, Field
 from zero_jax import random as _jax_random
 from zero_jax._types import PyTree as JaxPyTree
@@ -396,19 +414,38 @@ __all__ = [
     "AxisType",
     "BaseParameter",
     "CallableLayer",
+    "CallableLayerProtocol",
+    "CompilerDType",
     "ConfigParamValue",
+    "ConvKernelLayout",
     "DType",
     "DecoderHParams",
+    "Device",
+    "DeviceType",
     "LayerOutput",
+    "LogicalAxis",
+    "LogicalMesh",
+    "OpSchema",
     "PaddingTuple",
+    "PartitionSpec",
     "PaxConfig",
     "PoolingOutput",
+    "PyTreeNodeTypeclass",
     "QuantizerOutput",
     "RNNState",
+    "SHARDING_LATTICE",
     "Shape",
+    "ShardingLatticeElem",
+    "SpatialLayout",
     "SplitDimsMapping",
+    "StateParadigm",
+    "StrictCallableLayerProtocol",
+    "TREE_DEF_EQ",
+    "TREE_DEF_HASH",
+    "TREE_DEF_PRETTY",
     "Tensor",
     "TensorOrScalar",
+    "TreeDef",
     "WeightInit",
     "WeightSharding",
 ]

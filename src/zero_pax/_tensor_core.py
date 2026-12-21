@@ -22,6 +22,7 @@ from ml_switcheroo_compiler.ops.shape.indexing import take as _compiler_take
 from ml_switcheroo_compiler.tracing import ProxyTensor
 from ml_switcheroo_compiler.tracing.builder import TracingNodeBuilder
 from ml_switcheroo_compiler.tracing.state import global_tracing_state
+from ml_switcheroo_compiler.verification import EagerExecutionScope
 from ml_switcheroo_ir import (
     AttributeValue,
     Err,
@@ -308,7 +309,8 @@ def eager_execution_scope() -> Iterator[None]:
     _compiler_config.eager_mode = True
     global_tracing_state.is_tracing = False
     try:
-        yield
+        with EagerExecutionScope(True):
+            yield
     finally:
         global_tracing_state.is_tracing = prev_tracing
         _compiler_config.eager_mode = prev_eager
@@ -676,47 +678,49 @@ def _flatten_raw_sequence(val: OpValue | NestedSequence) -> list[float]:
 
 
 def _flatten_nested(val: TensorOrScalar) -> tuple[tuple[float, ...], tuple[int, ...]]:
-    """Flatten a scalar, nested sequence, or `ToListProtocol` object into `(flat_tuple, shape)`.
+    """Flatten a scalar, nested sequence, or eager tensor/array into `(flat_tuple, shape)`.
 
     Args:
-        val: Input tensor, scalar, external array, or nested sequence.
+        val: Input tensor, scalar, `JaxArray`, external array, or nested sequence.
 
     Returns:
         Pair `(flat_floats, shape_tuple)`.
     """
-    if isinstance(val, Tensor):
-        return val.flat_data, val.shape
-    if isinstance(val, CompilerTensor):
-        wrapped = Tensor.from_compiler_tensor(val)
-        return wrapped.flat_data, wrapped.shape
+    if isinstance(val, (Tensor, JaxArray, CompilerTensor, ProxyTensor)):
+        if isinstance(val, Tensor):
+            wrapped_t = val
+        elif isinstance(val, JaxArray):
+            wrapped_t = Tensor.from_jax(val)
+        else:
+            wrapped_t = Tensor.from_compiler_tensor(val)
+        if is_traced_tensor(wrapped_t):
+            raise_pax_domain_error(
+                ShapeBroadcastDomainFault(
+                    lhs_shape=wrapped_t.shape,
+                    rhs_shape=(),
+                    operation="_flatten_nested",
+                    detail="Cannot flatten a traced symbolic tensor or ProxyTensor to host floats.",
+                )
+            )
+        return wrapped_t.flat_data, wrapped_t.shape
     if isinstance(val, (int, float, bool)):
         return (float(val),), ()
     if isinstance(val, ToListProtocol):
         nested = val.tolist()
         flat_vals = tuple(_flatten_raw_sequence(nested))
         return flat_vals, tuple(int(d) for d in val.shape)
-    if (
-        val is None
-        or isinstance(val, (str, DType, Mapping, JaxArray, ProxyTensor))
-        or callable(val)
-    ):
+    if val is None or isinstance(val, (str, DType, Mapping)) or callable(val):
         return (0.0,), ()
 
     seq_items = list(val)
     if not seq_items:
         return (), (0,)
-    sub_flats: list[tuple[float, ...]] = []
-    first_sub_shape: tuple[int, ...] | None = None
-    for item in seq_items:
-        sub_flat, sub_shape = _flatten_nested(item)
-        if first_sub_shape is None:
-            first_sub_shape = sub_shape
-        sub_flats.append(sub_flat)
-    combined: list[float] = []
-    for sf in sub_flats:
-        combined.extend(sf)
-    resolved_sub = first_sub_shape if first_sub_shape is not None else ()
-    return tuple(combined), (len(seq_items),) + resolved_sub
+    first_flat, first_sub_shape = _flatten_nested(seq_items[0])
+    combined: list[float] = list(first_flat)
+    for item in seq_items[1:]:
+        sub_flat, _ = _flatten_nested(item)
+        combined.extend(sub_flat)
+    return tuple(combined), (len(seq_items),) + first_sub_shape
 
 
 def _chunk_sequence(items: Sequence[_ElemT], width: int) -> list[list[_ElemT]]:
@@ -1882,6 +1886,23 @@ def _normalize_shape(shape: int | Sequence[int]) -> tuple[int, ...]:
     return tuple(int(d) for d in shape)
 
 
+def _sequence_contains_tensor_like(items: Sequence[TensorOrScalar]) -> bool:
+    """Return `True` if `items` (or a nested list/tuple inside `items`) contains a tensor, `JaxArray`, or `ProxyTensor`.
+
+    Args:
+        items: Candidate Python sequence passed to `asarray`.
+
+    Returns:
+        `True` when `items` contains at least one tensor-backed or traced element.
+    """
+    for item in items:
+        if isinstance(item, (Tensor, JaxArray, CompilerTensor, ProxyTensor)):
+            return True
+        if isinstance(item, (list, tuple)) and _sequence_contains_tensor_like(item):
+            return True
+    return False
+
+
 def asarray(x: TensorOrScalar, dtype: DType | str | None = None) -> Tensor:
     """Convert `x` into a compiler-backed `Tensor` with zero copies for `Tensor`, `JaxArray`, `CompilerTensor`, and `ProxyTensor`.
 
@@ -1911,6 +1932,33 @@ def asarray(x: TensorOrScalar, dtype: DType | str | None = None) -> Tensor:
             if (resolved is None or converted.dtype == resolved)
             else converted.astype(resolved)
         )
+    if isinstance(x, (list, tuple)) and len(x) > 0 and _sequence_contains_tensor_like(x):
+        elem_tensors = [asarray(item, dtype=resolved) for item in x]
+        seq_dt = elem_tensors[0].dtype
+        for elem in elem_tensors[1:]:
+            seq_dt = _promote_dtypes(seq_dt, elem.dtype)
+        if resolved is not None:
+            seq_dt = resolved
+        unsqueezed = [
+            _unsqueeze_single_axis(
+                elem if elem.dtype == seq_dt else elem.astype(seq_dt),
+                0,
+            )
+            for elem in elem_tensors
+        ]
+        cts = [u._compiler_tensor for u in unsqueezed]
+        if not _is_traced_call(*cts):
+            stacked_ct = ensure_tensor(_cops.concatenate(cts, axis=0))
+            return Tensor.from_compiler_tensor(stacked_ct, dtype=seq_dt)
+        out_shape = (len(unsqueezed),) + elem_tensors[0].shape
+        stacked_ct = _emit_canonical_node(
+            "Concatenate",
+            cts,
+            {"axis": 0},
+            out_shape,
+            _to_compiler_dtype(seq_dt),
+        )
+        return Tensor.from_compiler_tensor(stacked_ct, dtype=seq_dt)
     flat, shape = _flatten_nested(x)
     return Tensor(flat, shape, dtype=resolved)
 
