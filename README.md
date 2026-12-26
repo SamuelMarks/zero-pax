@@ -1,6 +1,6 @@
 # Zero Framework API Shell
 
-> **Note:** This repository is an API-compatible pure-Python implementation of Google's [Pax](https://github.com/google/pax) and [Praxis](https://github.com/google/praxis) built on [ml-switcheroo-ir](https://github.com/SamuelMarks/ml-switcheroo-ir) (`v0.0.11`), [ml-switcheroo-compiler](https://github.com/SamuelMarks/ml-switcheroo-compiler) (`v0.0.6`), `pydantic`, and the pure-Python `zero-{jax,chex,optax,orbax,grain}` ecosystem, with zero runtime `numpy` or native C/C++ execution dependencies.
+> **Note:** This repository is an API-compatible pure-Python implementation of Google's [Pax](https://github.com/google/pax) and [Praxis](https://github.com/google/praxis) built on [ml-switcheroo-types](https://github.com/SamuelMarks/ml-switcheroo-types) (`v0.0.2`), [ml-switcheroo-ir](https://github.com/SamuelMarks/ml-switcheroo-ir) (`v0.0.12`), [ml-switcheroo-compiler](https://github.com/SamuelMarks/ml-switcheroo-compiler) (`v0.0.7`), `pydantic`, and the pure-Python `zero-{jax,chex,optax,orbax,grain}` ecosystem, with zero runtime `numpy` or native C/C++ execution dependencies.
 
 # zero-pax
 
@@ -17,7 +17,7 @@
 `zero-pax` is a foundational component of the **Abstract ML Machine Ecosystem**. The ecosystem solves the N-to-M translation problem in Machine Learning: instead of writing bespoke translators for every frontend framework (JAX, PyTorch, Keras, Pax) to every hardware target (WASM, WebGPU, TensorRT), computations are traced from N frontends into a strictly defined Intermediate Representation (`ml-switcheroo-ir`) and differentiated/compiled via `ml-switcheroo-compiler`.
 
 `zero-pax` provides a **pure-Python implementation of the [Pax/Praxis](https://github.com/google/pax) (`v1.4.0`) API surface** backed by a Haskell-inspired algebraic typing spine and full `zero-*` ecosystem orchestration:
-1. **108/108 Praxis Layers & Configurations (`zero_pax.praxis`)**: Certified against `ml-ecosystem-snapshots` `v0.0.9` (`pax_v1.4.0.json` via `ProvenSnapshot[EnvelopeAndHydratedPhase]`), covering activations, normalizations, convolutions, attentions, embeddings, SSM/recurrent blocks, ResNets, ViTs, Conformers, and Transformers.
+1. **108/108 Praxis Layers & Configurations (`zero_pax.praxis`)**: Certified against `ml-ecosystem-snapshots` `v0.0.11` (`pax_v1.4.0.json` via `ProvenSnapshot[EnvelopeAndHydratedPhase]` and `maxtext_v0.2.7.json` via `ProvenSnapshot[DeterministicSnapshotPhase]`), covering activations, normalizations, convolutions, attentions, embeddings, SSM/recurrent blocks, ResNets, ViTs, Conformers, and Transformers.
 2. **Haskell-Inspired Algebraic Spine (`zero_pax._algebra`)**: Closed 12-variant `ZeroPaxDomainError` sum type with total `fold_zero_pax_error` elimination, refined `NewType` smart constructors with `Eq`/`Ord`/`HashableWitness` dictionaries, certified `ZERO_PAX_DIALECT_CONTRACT` (`Iso`/`Codec`/`RngWitness`), and phase-indexed `ProvenGraph[AcyclicSchemaShardingPhase]` -> `FrozenLogicalGraph` verification.
 3. **End-to-End `zero-*` Ecosystem Integration (`zero_pax.praxis.{sharding,trees}`, `zero_pax.paxml`)**:
    - `zero-jax`: Mesh, `PartitionSpec`, `NamedSharding`, `checkpoint`/`remat`, `PyTree` parameter extraction/binding, `jit`, and `value_and_grad`.

@@ -142,6 +142,19 @@ def test_check_dependencies_bidirectional_manifest_hygiene(tmp_path: Path) -> No
     assert any("Unused runtime dependency 'pydantic'" in e for e in errs)
     assert any("Runtime third-party import 'zero_jax' is not declared" in e for e in errs)
 
+    fake_req_test = tmp_path / "requirements-test.txt"
+    fake_req_test.write_text("-r requirements.txt\npytest>=7.0\n", encoding="utf-8")
+    assert (
+        check_dependencies.check_no_duplicate_manifest_dependencies((fake_req, fake_req_test)) == []
+    )
+
+    dup_req_dev = tmp_path / "requirements-dev.txt"
+    dup_req_dev.write_text("-r requirements-test.txt\npydantic>=2.0\n", encoding="utf-8")
+    dup_errs = check_dependencies.check_no_duplicate_manifest_dependencies(
+        (fake_req, fake_req_test, dup_req_dev)
+    )
+    assert len(dup_errs) == 1 and "Duplicate dependency 'pydantic'" in dup_errs[0]
+
 
 def test_lint_typing_and_hacks_all_ast_and_comment_branches() -> None:
     """Verify pragma/noqa comment detection, missing annotations, `builtins`, and direct dunder calls."""

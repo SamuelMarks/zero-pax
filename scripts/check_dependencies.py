@@ -57,6 +57,12 @@ FORBIDDEN_PACKAGES: frozenset[str] = frozenset(
     }
 )
 
+DEFAULT_MANIFEST_PATHS: tuple[Path, ...] = (
+    Path("requirements.txt"),
+    Path("requirements-test.txt"),
+    Path("requirements-dev.txt"),
+)
+
 
 def _discover_stdlib_modules() -> frozenset[str]:
     """Build the set of Python standard library top-level module names.
@@ -161,8 +167,10 @@ def check_file(file_path: Path) -> list[str]:
 def _parse_requirements_packages(req_path: Path) -> list[tuple[int, str, str]]:
     """Parse `(lineno, raw_name, normalized_name)` entries from a requirements file.
 
+    Ignores blank lines, `#` comments, and pip option directives such as `-r`.
+
     Args:
-        req_path: Path to `requirements.txt` or `requirements-test.txt`.
+        req_path: Path to `requirements.txt`, `requirements-test.txt`, or `requirements-dev.txt`.
 
     Returns:
         List of `(line_number, raw_package_name, normalized_module_name)` triples.
@@ -172,12 +180,40 @@ def _parse_requirements_packages(req_path: Path) -> list[tuple[int, str, str]]:
     parsed: list[tuple[int, str, str]] = []
     for idx, raw_line in enumerate(req_path.read_text(encoding="utf-8").splitlines(), start=1):
         line = raw_line.split("#", 1)[0].strip()
-        if not line:
+        if not line or line.startswith("-"):
             continue
         match = re.match(r"^([a-zA-Z0-9_\-]+)", line)
         pkg_raw = match.group(1) if match else line
         parsed.append((idx, pkg_raw, pkg_raw.replace("-", "_")))
     return parsed
+
+
+def check_no_duplicate_manifest_dependencies(
+    manifest_paths: Sequence[Path] = DEFAULT_MANIFEST_PATHS,
+) -> list[str]:
+    """Verify that no dependency is declared more than once within or across requirement manifests.
+
+    Args:
+        manifest_paths: Ordered sequence of requirement manifest paths to audit.
+
+    Returns:
+        List of violation messages for any duplicate package declarations.
+    """
+    seen_first: dict[str, tuple[Path, int]] = {}
+    errors: list[str] = []
+    for req_path in manifest_paths:
+        for lineno, pkg_raw, pkg_norm in _parse_requirements_packages(req_path):
+            key = pkg_norm.lower()
+            prior = seen_first.get(key)
+            if prior is not None:
+                first_path, first_line = prior
+                errors.append(
+                    f"{req_path}:{lineno}: Duplicate dependency '{pkg_raw}' "
+                    f"(already declared at {first_path}:{first_line})"
+                )
+            else:
+                seen_first[key] = (req_path, lineno)
+    return errors
 
 
 def check_requirements_file(req_path: Path, is_test: bool = False) -> list[str]:
@@ -277,6 +313,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         all_errors.extend(check_requirements_file(Path("requirements.txt"), is_test=False))
         all_errors.extend(check_requirements_file(Path("requirements-dev.txt"), is_test=True))
         all_errors.extend(check_requirements_file(Path("requirements-test.txt"), is_test=True))
+        all_errors.extend(check_no_duplicate_manifest_dependencies())
         all_errors.extend(check_manifest_used_dependencies(Path("requirements.txt"), Path("src")))
 
     if all_errors:

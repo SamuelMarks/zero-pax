@@ -12,6 +12,10 @@ on:
 permissions:
   contents: read
 
+env:
+  UV_DYNAMIC_VERSIONING_BYPASS: "2.2.0"
+  PDM_BUILD_SCM_VERSION: "2.2.0"
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -30,13 +34,11 @@ jobs:
     - name: Install Dependencies
       run: |
         python -m pip install --upgrade pip
-        grep -v '^ml-ecosystem-snapshots' requirements-dev.txt | pip install -r /dev/stdin
         pip install --ignore-requires-python --no-deps \
           "griffelib @ git+https://github.com/SamuelMarks/griffe.git@rest#subdirectory=packages/griffelib" \
           "griffecli @ git+https://github.com/SamuelMarks/griffe.git@rest#subdirectory=packages/griffecli" \
           "griffe @ git+https://github.com/SamuelMarks/griffe.git@rest"
-        grep '^ml-ecosystem-snapshots' requirements-dev.txt | pip install --no-deps -r /dev/stdin
-        pip install --no-deps -r requirements.txt
+        pip install -r requirements-dev.txt
         pip install --no-build-isolation --no-deps -e .
 
     - name: Check Code Formatting (Ruff)
@@ -62,7 +64,7 @@ jobs:
     - name: Check Disallowed & Unused Dependencies
       run: python scripts/check_dependencies.py
 
-    - name: Check API & Signature Compliance (ml-ecosystem-snapshots v0.0.9)
+    - name: Check API & Signature Compliance (ml-ecosystem-snapshots v0.0.11)
       run: python scripts/check_compliance.py
 
     - name: Test & Coverage (100% Line, Branch, Function)
@@ -78,7 +80,7 @@ jobs:
 
   release:
     needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write

@@ -711,18 +711,27 @@ def test_packaging_dynamic_version_and_singular_ci_release_workflow() -> None:
     assert "\nversion =" not in pyproject_text
     assert 'path = "src/zero_pax/__init__.py"' in pyproject_text
     assert 'files = ["requirements.txt"]' in pyproject_text
-    assert 'dev = ["requirements-dev.txt"]' in pyproject_text
+    assert 'dev = ["requirements-test.txt", "requirements-dev.txt"]' in pyproject_text
     assert 'test = ["requirements-test.txt"]' in pyproject_text
     assert Path("requirements.txt").is_file()
     assert Path("requirements-dev.txt").is_file()
     assert Path("requirements-test.txt").is_file()
 
     req_text = Path("requirements.txt").read_text(encoding="utf-8")
+    req_test_text = Path("requirements-test.txt").read_text(encoding="utf-8")
+    req_dev_text = Path("requirements-dev.txt").read_text(encoding="utf-8")
+    assert req_test_text.splitlines()[0] == "-r requirements.txt"
+    assert req_dev_text.splitlines()[0] == "-r requirements-test.txt"
+
+    setup_text = Path("setup_dev_env.sh").read_text(encoding="utf-8")
+    assert '-r "$REPO_ROOT/requirements-dev.txt"' in setup_text
+    assert "releases/download/" not in setup_text
+
     expected_zero_wheels = (
         "ml-switcheroo-types @ https://github.com/SamuelMarks/ml-switcheroo-types/releases/download/v0.0.2/ml_switcheroo_types-0.0.2-py3-none-any.whl",
         "ml-switcheroo-ir @ https://github.com/SamuelMarks/ml-switcheroo-ir/releases/download/v0.0.12/ml_switcheroo_ir-0.0.12-py3-none-any.whl",
         "ml-switcheroo-compiler @ https://github.com/SamuelMarks/ml-switcheroo-compiler/releases/download/v0.0.7/ml_switcheroo_compiler-0.0.7-py3-none-any.whl",
-        "zero-jax @ https://github.com/SamuelMarks/zero-jax/releases/download/v0.12.1/zero_jax-0.12.1-py3-none-any.whl",
+        "zero-jax @ https://github.com/SamuelMarks/zero-jax/releases/download/v0.12.2/zero_jax-0.12.2-py3-none-any.whl",
         "zero-chex @ https://github.com/SamuelMarks/zero-chex/releases/download/v0.1.92/zero_chex-0.1.92-py3-none-any.whl",
         "zero-optax @ https://github.com/SamuelMarks/zero-optax/releases/download/v0.2.9/zero_optax-0.2.9-py3-none-any.whl",
         "zero-orbax @ https://github.com/SamuelMarks/zero-orbax/releases/download/v0.12.13/zero_orbax-0.12.13-py3-none-any.whl",

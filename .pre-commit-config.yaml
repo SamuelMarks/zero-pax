@@ -51,7 +51,7 @@ repos:
         pass_filenames: false
 
       - id: check-compliance
-        name: Check ml-ecosystem-snapshots v0.0.9 and Semantic Plan Compliance
+        name: Check ml-ecosystem-snapshots v0.0.11 and Semantic Plan Compliance
         entry: ./setup_dev_env.sh --exec python3 scripts/check_compliance.py
         language: system
         types: [python]

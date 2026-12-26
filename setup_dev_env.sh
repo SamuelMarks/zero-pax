@@ -1,82 +1,108 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+export UV_DYNAMIC_VERSIONING_BYPASS="2.2.0"
+export PDM_BUILD_SCM_VERSION="2.2.0"
+
 REPO_ROOT="$(cd "$(dirname "$0")" && pwd)"
+GRIFFE_GIT_REPO="git+https://github.com/SamuelMarks/griffe.git@rest"
+
+_requirements_fingerprint() {
+  if command -v shasum >/dev/null 2>&1; then
+    shasum -a 256 \
+      "$REPO_ROOT/requirements.txt" \
+      "$REPO_ROOT/requirements-test.txt" \
+      "$REPO_ROOT/requirements-dev.txt" | shasum -a 256 | awk '{print substr($1, 1, 16)}'
+  elif command -v sha256sum >/dev/null 2>&1; then
+    sha256sum \
+      "$REPO_ROOT/requirements.txt" \
+      "$REPO_ROOT/requirements-test.txt" \
+      "$REPO_ROOT/requirements-dev.txt" | sha256sum | awk '{print substr($1, 1, 16)}'
+  else
+    cksum \
+      "$REPO_ROOT/requirements.txt" \
+      "$REPO_ROOT/requirements-test.txt" \
+      "$REPO_ROOT/requirements-dev.txt" | cksum | awk '{print $1}'
+  fi
+}
+
+REQS_FINGERPRINT="$(_requirements_fingerprint)"
+READY_MARKER=".ready_${REQS_FINGERPRINT}"
 
 _is_ready_venv() {
   local venv_dir="$1"
   [ -x "$venv_dir/bin/python3" ] || return 1
-  if [ -f "$venv_dir/.ready_v140" ]; then
+  if [ -f "$venv_dir/$READY_MARKER" ]; then
     [ -x "$venv_dir/bin/ruff" ] || command -v ruff >/dev/null 2>&1 || return 1
     return 0
   fi
   "$venv_dir/bin/python3" -c '
+import importlib.metadata as md
 import sys
 if sys.version_info < (3, 10):
     raise SystemExit(1)
-import build, hatch_requirements_txt, hatchling, interrogate, ml_ecosystem_snapshots, ml_switcheroo_compiler, ml_switcheroo_ir, ml_switcheroo_types, mypy, pydantic, pytest, zero_chex, zero_grain, zero_jax, zero_optax, zero_orbax
+import build, cdd, editables, griffe, hatch_requirements_txt, hatchling, interrogate, ml_ecosystem_snapshots, ml_switcheroo_compiler, ml_switcheroo_ir, ml_switcheroo_types, mypy, pydantic, pytest, pytest_cov, zero_chex, zero_grain, zero_jax, zero_optax, zero_orbax
+if tuple(int(part) for part in md.version("zero-jax").split(".")[:3]) < (0, 12, 2):
+    raise SystemExit(1)
 ' >/dev/null 2>&1 || return 1
   [ -x "$venv_dir/bin/ruff" ] || command -v ruff >/dev/null 2>&1 || return 1
-  touch "$venv_dir/.ready_v140" 2>/dev/null || true
+  rm -f "$venv_dir"/.ready_* 2>/dev/null || true
+  touch "$venv_dir/$READY_MARKER" 2>/dev/null || true
   return 0
+}
+
+_find_uv() {
+  if [ -x "$HOME/.local/bin/uv" ]; then
+    printf '%s\n' "$HOME/.local/bin/uv"
+  elif command -v uv >/dev/null 2>&1; then
+    command -v uv
+  fi
+  return 0
+}
+
+_run_pip() {
+  local py_exec="$1"
+  local uv_exec="$2"
+  shift 2
+  if [ -n "$uv_exec" ]; then
+    "$uv_exec" pip install --python "$py_exec" "$@"
+  else
+    "$py_exec" -m pip install "$@"
+  fi
+}
+
+_install_env_deps() {
+  local py_exec="$1"
+  local uv_exec="$2"
+  shift 2
+
+  if [ -d "$REPO_ROOT/../griffe/packages/griffelib" ]; then
+    _run_pip "$py_exec" "$uv_exec" "$@" --no-deps \
+      -e "$REPO_ROOT/../griffe/packages/griffelib" \
+      -e "$REPO_ROOT/../griffe/packages/griffecli" \
+      -e "$REPO_ROOT/../griffe"
+  elif [ -z "$uv_exec" ]; then
+    "$py_exec" -m pip install "$@" --ignore-requires-python --no-deps \
+      "griffelib @ ${GRIFFE_GIT_REPO}#subdirectory=packages/griffelib" \
+      "griffecli @ ${GRIFFE_GIT_REPO}#subdirectory=packages/griffecli" \
+      "griffe @ ${GRIFFE_GIT_REPO}"
+  fi
+  _run_pip "$py_exec" "$uv_exec" "$@" -r "$REPO_ROOT/requirements-dev.txt"
+  _run_pip "$py_exec" "$uv_exec" "$@" --no-build-isolation --no-deps -e "$REPO_ROOT"
 }
 
 _bootstrap_venv() {
   local target_venv="$1"
-  local uv_bin=""
-  if [ -x "$HOME/.local/bin/uv" ]; then
-    uv_bin="$HOME/.local/bin/uv"
-  elif command -v uv >/dev/null 2>&1; then
-    uv_bin="$(command -v uv)"
-  fi
+  local uv_bin
+  uv_bin="$(_find_uv)"
 
   if [ -n "$uv_bin" ]; then
     "$uv_bin" venv --seed --python 3.12 --clear "$target_venv" >/dev/null
-    "$uv_bin" pip install --python "$target_venv/bin/python" --quiet \
-      pytest pytest-cov mypy ruff interrogate pydantic typing-extensions \
-      build hatchling hatch-requirements-txt editables
-    "$uv_bin" pip install --python "$target_venv/bin/python" --quiet \
-      "cdd @ https://github.com/offscale/cdd-python/releases/download/v0.0.99rc46/cdd-0.0.99rc46-py3-none-any.whl"
-    if [ -d "$REPO_ROOT/../griffe/packages/griffelib" ]; then
-      "$uv_bin" pip install --python "$target_venv/bin/python" --quiet --no-deps \
-        -e "$REPO_ROOT/../griffe/packages/griffelib" \
-        -e "$REPO_ROOT/../griffe/packages/griffecli" \
-        -e "$REPO_ROOT/../griffe"
-    else
-      "$target_venv/bin/pip" install --quiet --ignore-requires-python --no-deps \
-        "griffelib @ git+https://github.com/SamuelMarks/griffe.git@rest#subdirectory=packages/griffelib" \
-        "griffecli @ git+https://github.com/SamuelMarks/griffe.git@rest#subdirectory=packages/griffecli" \
-        "griffe @ git+https://github.com/SamuelMarks/griffe.git@rest"
-    fi
-    "$uv_bin" pip install --python "$target_venv/bin/python" --quiet \
-      "ml-switcheroo-types @ https://github.com/SamuelMarks/ml-switcheroo-types/releases/download/v0.0.2/ml_switcheroo_types-0.0.2-py3-none-any.whl" \
-      "ml-switcheroo-ir @ https://github.com/SamuelMarks/ml-switcheroo-ir/releases/download/v0.0.12/ml_switcheroo_ir-0.0.12-py3-none-any.whl" \
-      "ml-switcheroo-compiler @ https://github.com/SamuelMarks/ml-switcheroo-compiler/releases/download/v0.0.7/ml_switcheroo_compiler-0.0.7-py3-none-any.whl"
-    "$uv_bin" pip install --python "$target_venv/bin/python" --quiet --no-deps \
-      "ml-ecosystem-snapshots @ https://github.com/SamuelMarks/ml-ecosystem-snapshots/releases/download/v0.0.11/ml_ecosystem_snapshots-0.0.11-py3-none-any.whl" \
-      "zero-jax @ https://github.com/SamuelMarks/zero-jax/releases/download/v0.12.1/zero_jax-0.12.1-py3-none-any.whl" \
-      "zero-chex @ https://github.com/SamuelMarks/zero-chex/releases/download/v0.1.92/zero_chex-0.1.92-py3-none-any.whl" \
-      "zero-optax @ https://github.com/SamuelMarks/zero-optax/releases/download/v0.2.9/zero_optax-0.2.9-py3-none-any.whl" \
-      "zero-orbax @ https://github.com/SamuelMarks/zero-orbax/releases/download/v0.12.13/zero_orbax-0.12.13-py3-none-any.whl" \
-      "zero-grain @ https://github.com/SamuelMarks/zero-grain/releases/download/v0.2.19/zero_grain-0.2.19-py3-none-any.whl"
+    _install_env_deps "$target_venv/bin/python" "$uv_bin" --quiet
   else
     python3 -m venv "$target_venv"
-    "$target_venv/bin/pip" install --quiet --upgrade pip
-    "$target_venv/bin/pip" install --quiet \
-      pytest pytest-cov mypy ruff interrogate pydantic typing-extensions \
-      build hatchling hatch-requirements-txt editables \
-      "cdd @ https://github.com/offscale/cdd-python/releases/download/v0.0.99rc46/cdd-0.0.99rc46-py3-none-any.whl"
-    "$target_venv/bin/pip" install --quiet \
-      "ml-switcheroo-types @ https://github.com/SamuelMarks/ml-switcheroo-types/releases/download/v0.0.2/ml_switcheroo_types-0.0.2-py3-none-any.whl" \
-      "ml-switcheroo-ir @ https://github.com/SamuelMarks/ml-switcheroo-ir/releases/download/v0.0.12/ml_switcheroo_ir-0.0.12-py3-none-any.whl" \
-      "ml-switcheroo-compiler @ https://github.com/SamuelMarks/ml-switcheroo-compiler/releases/download/v0.0.7/ml_switcheroo_compiler-0.0.7-py3-none-any.whl"
-    "$target_venv/bin/pip" install --quiet --no-deps \
-      "ml-ecosystem-snapshots @ https://github.com/SamuelMarks/ml-ecosystem-snapshots/releases/download/v0.0.11/ml_ecosystem_snapshots-0.0.11-py3-none-any.whl" \
-      "zero-jax @ https://github.com/SamuelMarks/zero-jax/releases/download/v0.12.1/zero_jax-0.12.1-py3-none-any.whl" \
-      "zero-chex @ https://github.com/SamuelMarks/zero-chex/releases/download/v0.1.92/zero_chex-0.1.92-py3-none-any.whl" \
-      "zero-optax @ https://github.com/SamuelMarks/zero-optax/releases/download/v0.2.9/zero_optax-0.2.9-py3-none-any.whl" \
-      "zero-orbax @ https://github.com/SamuelMarks/zero-orbax/releases/download/v0.12.13/zero_orbax-0.12.13-py3-none-any.whl" \
-      "zero-grain @ https://github.com/SamuelMarks/zero-grain/releases/download/v0.2.19/zero_grain-0.2.19-py3-none-any.whl"
+    "$target_venv/bin/python" -m pip install --quiet --upgrade pip
+    _install_env_deps "$target_venv/bin/python" "" --quiet
   fi
 }
 
@@ -103,18 +129,15 @@ if [ "${1:-}" = "--exec" ]; then
 fi
 
 echo "Setting up local editable environment..."
-pip uninstall -y zero-flax ml-switcheroo >/dev/null 2>&1 || true
-pip install build hatchling hatch-requirements-txt editables pydantic
-pip install https://github.com/SamuelMarks/ml-switcheroo-types/releases/download/v0.0.2/ml_switcheroo_types-0.0.2-py3-none-any.whl
-pip install https://github.com/SamuelMarks/ml-switcheroo-ir/releases/download/v0.0.12/ml_switcheroo_ir-0.0.12-py3-none-any.whl
-pip install https://github.com/SamuelMarks/ml-switcheroo-compiler/releases/download/v0.0.7/ml_switcheroo_compiler-0.0.7-py3-none-any.whl
-pip install https://github.com/offscale/cdd-python/releases/download/v0.0.99rc46/cdd-0.0.99rc46-py3-none-any.whl || true
-pip install --no-deps https://github.com/SamuelMarks/ml-ecosystem-snapshots/releases/download/v0.0.11/ml_ecosystem_snapshots-0.0.11-py3-none-any.whl
-pip install --no-deps \
-  "zero-jax @ https://github.com/SamuelMarks/zero-jax/releases/download/v0.12.1/zero_jax-0.12.1-py3-none-any.whl" \
-  "zero-chex @ https://github.com/SamuelMarks/zero-chex/releases/download/v0.1.92/zero_chex-0.1.92-py3-none-any.whl" \
-  "zero-optax @ https://github.com/SamuelMarks/zero-optax/releases/download/v0.2.9/zero_optax-0.2.9-py3-none-any.whl" \
-  "zero-orbax @ https://github.com/SamuelMarks/zero-orbax/releases/download/v0.12.13/zero_orbax-0.12.13-py3-none-any.whl" \
-  "zero-grain @ https://github.com/SamuelMarks/zero-grain/releases/download/v0.2.19/zero_grain-0.2.19-py3-none-any.whl"
-pip install --no-deps -e .
+PY_EXEC="$(command -v python3 || command -v python)"
+UV_EXEC=""
+if ! "$PY_EXEC" -m pip --version >/dev/null 2>&1; then
+  UV_EXEC="$(_find_uv)"
+fi
+if [ -n "$UV_EXEC" ]; then
+  "$UV_EXEC" pip uninstall --python "$PY_EXEC" zero-flax ml-switcheroo >/dev/null 2>&1 || true
+else
+  "$PY_EXEC" -m pip uninstall -y zero-flax ml-switcheroo >/dev/null 2>&1 || true
+fi
+_install_env_deps "$PY_EXEC" "$UV_EXEC"
 echo "Done!"
